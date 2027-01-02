@@ -1039,10 +1039,14 @@ def _to_output_format(
 
     Numeric columns get the dtype of their field (e.g., `Int32` or `Float32`) rather than the
     `Int64`/`Float64` that would be inferred from Python values. In Polars, a column with no values
-    gets its field's dtype too.
+    gets its field's dtype too, and the CRS of a geometry field with a `crs=` is kept with the
+    DataFrame. A GeoDataFrame has the geometry fields as GeoSeries.
     """
     if output == "dict":
         return data
+
+    if output == "geopandas":
+        return _to_geopandas(data, fields or {})
 
     # The numeric fields whose dtype is set explicitly (other dtypes are inferred correctly)
     numeric_fields = {
@@ -1085,7 +1089,17 @@ def _to_output_format(
             ):
                 schema_overrides[col_name] = empty_dtypes[field.dtype]
 
-        return pl.DataFrame(data, schema_overrides=schema_overrides)
+        frame = pl.DataFrame(data, schema_overrides=schema_overrides)
+        crs = {
+            col_name: field._crs
+            for col_name, field in (fields or {}).items()
+            if isinstance(field, GeoField) and field._crs is not None and col_name in data
+        }
+        if crs:
+            from pointblank._geo import _remember_crs
+
+            frame = _remember_crs(frame, crs)
+        return frame
 
     if output == "pandas":
         if not _is_lib_present("pandas"):
@@ -1112,3 +1126,55 @@ def _to_output_format(
         return pd.DataFrame(columns)
 
     raise ValueError(f"Unknown output format: {output}")
+
+
+def _to_geopandas(data: dict[str, list[Any]], fields: dict[str, Field]) -> Any:
+    """
+    A GeoDataFrame of the data, with each geometry field as a GeoSeries in its CRS (EPSG:4326 if
+    it has none), and the first of them as the active geometry.
+    """
+    geo_columns = [
+        col_name
+        for col_name, field in fields.items()
+        if isinstance(field, GeoField) and col_name in data
+    ]
+    if not geo_columns:
+        raise ValueError(
+            'output="geopandas" needs a geometry column: give the schema a `geo_field()`.'
+        )
+    if not _is_lib_present("geopandas"):
+        raise ImportError(
+            "The GeoPandas library is not installed but is required when specifying "
+            '`output="geopandas"`: install it with `pip install geopandas`.'
+        )
+    import geopandas as gpd
+
+    # pyrefly: ignore[missing-import]  # optional dependency
+    import shapely
+
+    frame = _to_output_format(
+        {col_name: values for col_name, values in data.items() if col_name not in geo_columns}
+        | {col_name: [None] * len(data[col_name]) for col_name in geo_columns},
+        "pandas",
+        {col_name: field for col_name, field in fields.items() if col_name not in geo_columns},
+    )[list(data)]
+    for col_name in geo_columns:
+        field = fields[col_name]
+        assert isinstance(field, GeoField)
+        geometries: list[Any] = []
+        for value in data[col_name]:
+            try:
+                if value is None or isinstance(value, shapely.Geometry):
+                    geometries.append(value)
+                elif isinstance(value, (bytes, bytearray, memoryview)):
+                    geometries.append(shapely.from_wkb(bytes(value)))
+                else:
+                    geometries.append(shapely.from_wkt(value))
+            except Exception as e:
+                raise ValueError(
+                    f"Column '{col_name}' got the value {value!r}, which can't be read as a "
+                    f"geometry for a GeoDataFrame ({str(e).splitlines()[0]})."
+                ) from None
+        crs = "EPSG:4326" if field._crs is None else field._crs
+        frame[col_name] = gpd.GeoSeries(geometries, index=frame.index, crs=crs)
+    return gpd.GeoDataFrame(frame, geometry=geo_columns[0])
