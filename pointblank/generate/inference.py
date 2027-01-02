@@ -4,7 +4,7 @@ import datetime
 import decimal
 import math
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from pointblank.field import (
     FLOAT_DTYPES,
@@ -343,19 +343,46 @@ def _geometries(dtype_str: str, values: list[Any]) -> list[Any] | None:
     return [None if v is None else next(geometries) for v in values]
 
 
+def _crs_code(crs: Any) -> str | None:
+    from pointblank._geo import crs_label
+
+    label = crs_label(crs)
+    return None if label is None else label.upper()
+
+
+def _column_crs(tbl: Any, column: str) -> Any:
+    """The CRS of a column of a table, if it's known (see `pointblank._geo.column_crs()`)."""
+    try:
+        from pointblank._geo import column_crs
+
+        return column_crs(tbl, column)
+    except Exception:
+        return None
+
+
 def _infer_geo_field(
     dtype_str: str,
     values: list[Any],
     null_count: int,
     total_count: int,
+    crs_of: Callable[[], Any] | None = None,
 ) -> GeoField | None:
     """
     Infer a GeoField (of WKB) from a geometry column: its geometry types, and, for a column in
-    longitude and latitude, a bounding box around its geometries and their typical size. `None`
-    if the column isn't of geometries (or if shapely isn't installed).
+    longitude and latitude or in a projected CRS (the column's CRS if it's known, from `crs_of`), a
+    bounding box around its geometries and their typical size. `None` if the column isn't of
+    geometries (or if shapely isn't installed).
     """
-    from pointblank.field import _GEO_MIN_EXTENT_PER_VERTEX, _GEO_PART_SHARE, GEO_MULTI_PARTS
-    from pointblank.field import GEO_DEFAULT_SIZE, GEO_TYPES
+    from pointblank.field import (
+        _GEO_MIN_EXTENT_PER_VERTEX,
+        _GEO_PART_SHARE,
+        _GEO_PROJECTED_MAX_SIZE_M,
+        _GEO_PROJECTED_MIN_EXTENT_PER_VERTEX,
+        GEO_DEFAULT_SIZE,
+        GEO_MULTI_PARTS,
+        GEO_TYPES,
+        _geo_crs,
+    )
 
     geometries = _geometries(dtype_str, values)
     if geometries is None:
@@ -366,6 +393,23 @@ def _infer_geo_field(
     non_null = [g for g in geometries if g is not None and not g.is_empty]
     kwargs: dict[str, Any] = {"format": "wkb"}
 
+    # The CRS of the column (kept unless it's WGS 84), and the length in metres of its unit if
+    # it's projected (a CRS that can't be read, or that needs pyproj without it, is left out)
+    unit: float | None = None
+    crs = None if crs_of is None else crs_of()
+    if crs is not None:
+        try:
+            normalized, unit = _geo_crs(crs)
+        except Exception:
+            normalized, unit = None, None
+        if normalized is not None and _crs_code(normalized) not in ("EPSG:4326", "OGC:CRS84"):
+            kwargs["crs"] = normalized
+    default_size = GEO_DEFAULT_SIZE if unit is None else float(f"{1000.0 / unit:.2g}")
+    largest = 90.0 if unit is None else _GEO_PROJECTED_MAX_SIZE_M / unit
+    min_extent = (
+        _GEO_MIN_EXTENT_PER_VERTEX if unit is None else _GEO_PROJECTED_MIN_EXTENT_PER_VERTEX
+    )
+
     # The geometry types, in the order of `GEO_TYPES` (other types, such as a geometry
     # collection, can't be generated)
     found = {g.geom_type for g in non_null}
@@ -374,19 +418,20 @@ def _infer_geo_field(
     shapes = [g for g in non_null if g.geom_type in GEO_TYPES and "Point" not in g.geom_type]
 
     # The typical size of the lines and polygons (the median of their extents, with 2
-    # significant digits), for a column in longitude and latitude
+    # significant digits), for a column in longitude and latitude or in a projected CRS
     size: float | None = None
     bounds: list[float] | None = None
     if non_null:
         bounds = [float(v) for v in shapely.total_bounds(non_null)]
         xmin, ymin, xmax, ymax = bounds
-        if not (-180 <= xmin and xmax <= 180 and -90 <= ymin and ymax <= 90):
+        in_lon_lat = -180 <= xmin and xmax <= 180 and -90 <= ymin and ymax <= 90
+        if unit is None and not in_lon_lat:
             bounds = None
     if bounds is not None:
         extents = sorted(max(b[2] - b[0], b[3] - b[1]) for b in (g.bounds for g in shapes))
         median = extents[len(extents) // 2] if extents else 0.0
         if median > 0:
-            size = min(float(f"{median:.2g}"), 90.0)
+            size = min(float(f"{median:.2g}"), largest)
 
     # The number of vertices of each line and polygon (a polygon's closing point isn't counted),
     # at most as many as fit the size with 6 decimals
@@ -404,27 +449,29 @@ def _infer_geo_field(
             if any(g.geom_type.startswith("Multi") for g in shapes)
             else 1.0
         )
-        extent = GEO_DEFAULT_SIZE if size is None else size
-        cap = int(extent * share / _GEO_MIN_EXTENT_PER_VERTEX)
+        extent = default_size if size is None else size
+        cap = int(extent * share / min_extent)
         if cap < least:
             # (geometries too small for even the fewest vertices are generated a little larger)
-            size = float(f"{least * _GEO_MIN_EXTENT_PER_VERTEX / share * 1.1:.2g}")
+            size = float(f"{least * min_extent / share * 1.1:.2g}")
             cap = least
         most = max(least, min(max(counts), cap))
         kwargs["n_points"] = (min(max(min(counts), 2), most), most)
 
     # A bounding box around all of the geometries, with each side at least twice the size, so a
-    # geometry fits inside it
+    # geometry fits inside it (in the CRS's coordinates, for a projected one)
     if bounds is not None:
         xmin, ymin, xmax, ymax = bounds
-        pad = 2 * (GEO_DEFAULT_SIZE if size is None else size)
+        pad = 2 * (default_size if size is None else size)
+        x_limit, y_limit = (180.0, 90.0) if unit is None else (math.inf, math.inf)
         if xmax - xmin < pad:
             mid = (xmin + xmax) / 2
-            xmin, xmax = max(mid - pad / 2, -180.0), min(mid + pad / 2, 180.0)
+            xmin, xmax = max(mid - pad / 2, -x_limit), min(mid + pad / 2, x_limit)
         if ymax - ymin < pad:
             mid = (ymin + ymax) / 2
-            ymin, ymax = max(mid - pad / 2, -90.0), min(mid + pad / 2, 90.0)
-        kwargs["region"] = tuple(round(v, 6) for v in (xmin, ymin, xmax, ymax))
+            ymin, ymax = max(mid - pad / 2, -y_limit), min(mid + pad / 2, y_limit)
+        decimals = 6 if unit is None else 2
+        kwargs["region"] = tuple(round(v, decimals) for v in (xmin, ymin, xmax, ymax))
     if size is not None:
         kwargs["size"] = size
 
@@ -747,7 +794,9 @@ def infer_fields_from_table(
         null_count = sum(1 for v in values if v is None)
 
         # A geometry column (of shapely geometries or of WKB) gets a geometry field
-        geo_field = _infer_geo_field(dtype_str, values, null_count, total_count)
+        geo_field = _infer_geo_field(
+            dtype_str, values, null_count, total_count, crs_of=lambda: _column_crs(tbl, name)
+        )
         if geo_field is not None:
             result.append((name, geo_field))
             continue

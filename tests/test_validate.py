@@ -25950,6 +25950,30 @@ def test_conjointly_step_report_assertion() -> None:
 # =============================================================================
 
 
+def test_tbl_reconcile_autobrief_and_failure_text():
+    tbl = pl.DataFrame({"a": [1, 2]})
+
+    def step(**kwargs):
+        validation = Validate(tbl, thresholds=1, **kwargs)
+        return validation.tbl_reconcile(tbl.head(1), measures="a", brief=True).interrogate()
+
+    info = step().validation_info[0]
+    assert info.autobrief == (
+        "Expect that the aggregates of the table match those of the comparison table."
+    )
+    assert info.failure_text == (
+        "Failure to validate that the aggregates of the table match those of the comparison table."
+    )
+
+    with pytest.raises(AssertionError, match="Step 1: Expect that the aggregates of the table"):
+        step().assert_passing()
+
+    for lang in REPORTING_LANGUAGES:
+        info = step(lang=lang).validation_info[0]
+        assert info.autobrief and info.failure_text
+        assert info.autobrief != info.failure_text
+
+
 def test_data_freshness_recent_data() -> None:
     """Test that data_freshness() passes when data is within max_age."""
     df = pl.DataFrame(
@@ -27049,6 +27073,46 @@ def test_data_freshness_daylight_saving_time() -> None:
     assert validation.n_passed(i=1, scalar=True) == 1
 
 
+@pytest.mark.parametrize(
+    "day, hours",
+    [
+        # In New York, noon to noon is 25 hours when daylight saving time ends, 23 when it starts
+        (datetime.date(2024, 11, 3), 25),
+        (datetime.date(2024, 3, 10), 23),
+    ],
+)
+@pytest.mark.parametrize("aware_data", [True, False])
+@pytest.mark.parametrize("aware_reference", [True, False])
+def test_data_freshness_daylight_saving_time_change(
+    aware_reference, aware_data, day, hours
+) -> None:
+    """The age counts the hour that daylight saving time adds or skips."""
+    new_york = ZoneInfo("America/New_York")
+    ref_time = datetime.datetime.combine(day, datetime.time(12))
+    data_time = ref_time - datetime.timedelta(days=1)
+
+    if aware_data:
+        data_time = data_time.replace(tzinfo=new_york)
+    if aware_reference:
+        ref_time = ref_time.replace(tzinfo=new_york)
+
+    validation = (
+        Validate(pl.DataFrame({"updated_at": [data_time]}))
+        .data_freshness(
+            column="updated_at",
+            max_age="24 hours",
+            reference_time=ref_time,
+            timezone="America/New_York",
+        )
+        .interrogate()
+    )
+
+    step = validation.validation_info[0]
+    assert step.val_info["age"] == datetime.timedelta(hours=hours)
+    assert step.val_info["reference_time"].hour == 12
+    assert step.all_passed is (hours <= 24)
+
+
 def test_data_freshness_very_small_max_age() -> None:
     """Test data_freshness() with very small max_age values."""
     ref_time = datetime.datetime(2024, 6, 15, 12, 0, 0)
@@ -27535,6 +27599,32 @@ def test_polish_failure_text_reports_the_failures():
         assert info.failure_text.startswith("Przekroczenie nieudanych jednostek testowych")
 
 
+def test_in_table_autobrief_and_failure_text():
+    tbl = pl.DataFrame({"a": [1, 2], "b": [3, 4]})
+
+    def step(columns, **kwargs):
+        validation = Validate(tbl, thresholds=1, **kwargs)
+        return validation.col_vals_in_table(
+            columns, ref_table=tbl.head(1), ref_column=columns
+        ).interrogate()
+
+    info = step("a").validation_info[0]
+    assert info.autobrief == "Expect that values in `a` should be in the reference table."
+    assert info.failure_text == (
+        "Exceedance of failed test units where values in `a` should have been in the "
+        "reference table."
+    )
+
+    with pytest.raises(AssertionError, match="Step 1: Expect that values in `a` should be in"):
+        step("a").assert_passing()
+
+    # A composite key shows all of its columns
+    for lang in REPORTING_LANGUAGES:
+        info = step(["a", "b"], lang=lang).validation_info[0]
+        for text in (info.autobrief, info.failure_text):
+            assert "`a`" in text and "`b`" in text
+
+
 def test_within_spec_autobrief_and_failure_text():
     tbl = pl.DataFrame({"code": ["K1A 0B1", "x"]})
 
@@ -27562,6 +27652,19 @@ def test_within_spec_autobrief_and_failure_text():
         assert "`code`" in info.failure_text and "`postal_code[CA]`" in info.failure_text
 
 
+@pytest.mark.parametrize("inverse", [False, True])
+def test_regex_texts_show_the_pattern_in_every_language(inverse):
+    tbl = pl.DataFrame({"code": ["a1"]})
+    pattern = "^a1$" if inverse else "^z9$"
+
+    for lang in REPORTING_LANGUAGES:
+        validation = Validate(tbl, thresholds=1, lang=lang)
+        validation = validation.col_vals_regex("code", pattern, inverse=inverse).interrogate()
+        info = validation.validation_info[0]
+        assert "`code`" in info.autobrief and pattern in info.autobrief
+        assert "`code`" in info.failure_text and pattern in info.failure_text
+
+
 @pytest.mark.parametrize("direction", ["increasing", "decreasing"])
 def test_increasing_decreasing_autobrief_and_failure_text(direction):
     tbl = pl.DataFrame({"a": [1, 3, 2]})
@@ -27581,6 +27684,26 @@ def test_increasing_decreasing_autobrief_and_failure_text(direction):
 
     # The report has the brief too
     assert f"should be {direction}" in step().get_tabular_report().as_raw_html()
+
+
+def test_tbl_match_autobrief_and_failure_text():
+    tbl = pl.DataFrame({"a": [1, 2]})
+
+    def step(**kwargs):
+        validation = Validate(tbl, thresholds=1, **kwargs)
+        return validation.tbl_match(tbl.head(1), brief=True).interrogate()
+
+    info = step().validation_info[0]
+    assert info.autobrief == "Expect that the table matches the comparison table."
+    assert info.failure_text == ("Failure to validate that the table matches the comparison table.")
+
+    with pytest.raises(AssertionError, match="Step 1: Expect that the table matches"):
+        step().assert_passing()
+
+    for lang in REPORTING_LANGUAGES:
+        info = step(lang=lang).validation_info[0]
+        assert info.autobrief and info.failure_text
+        assert info.autobrief != info.failure_text
 
 
 def test_increasing_decreasing_autobrief_in_all_languages():

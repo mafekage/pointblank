@@ -11,6 +11,7 @@ from pointblank.generate import geometry as geo_gen
 
 pl = pytest.importorskip("polars")
 shapely = pytest.importorskip("shapely")
+np = pytest.importorskip("numpy")
 
 
 def _report(validation):
@@ -423,6 +424,236 @@ class TestWithoutShapely:
 
 
 # ---------------------------------------------------------------------------
+# A projected `crs=`, and `output="geopandas"`
+# ---------------------------------------------------------------------------
+
+
+def _no_pyproj():
+    return mock.patch("pointblank._geo_steps._pyproj_or_none", return_value=None)
+
+
+def _at_most_two_decimals(geometries):
+    coordinates = shapely.get_coordinates(geometries).ravel()
+    return bool(np.all(np.abs(coordinates - np.round(coordinates, 2)) < 1e-6))
+
+
+class TestProjectedCrs:
+    def test_crs_forms(self):
+        pyproj = pytest.importorskip("pyproj")
+        field = geo_field(crs=32618)
+        assert field._crs == "EPSG:32618" and field._unit == 1.0
+        assert field.extent == 1000.0 and field.decimals == 2
+        assert geo_field(crs=pyproj.CRS.from_epsg(3978))._crs == "EPSG:3978"
+        assert geo_field(crs="EPSG:4326")._unit is None
+        # (US survey feet: 1 km is about 3,300 of them)
+        assert geo_field(crs="EPSG:2263").extent == 3300.0
+
+    def test_lon_lat_crs_keeps_degrees(self):
+        field = geo_field(types="Polygon", crs="EPSG:4269")
+        assert field._unit is None and field.extent == 0.01 and field.decimals == 6
+        with _no_pyproj():
+            assert geo_field(crs="EPSG:4258")._unit is None
+
+    def test_projected_needs_pyproj(self):
+        with _no_pyproj(), pytest.raises(ImportError, match="needs pyproj for crs=32618"):
+            geo_field(crs=32618)
+
+    @pytest.mark.parametrize(
+        "kwargs, error, message",
+        [
+            ({"crs": True}, TypeError, "The crs= of geo_field\\(\\) must be a CRS"),
+            ({"crs": "EPSG:999999"}, ValueError, "isn't a CRS that pyproj knows"),
+            ({"crs": 4978}, ValueError, "in longitude and latitude or projected"),
+            ({"crs": 32618, "size": 2e7}, ValueError, "a length in the unit of the CRS"),
+            ({"crs": 32618, "size": 0}, ValueError, "a length in the unit of the CRS"),
+            (
+                {"crs": 32618, "types": "Polygon", "size": 1, "n_points": 8},
+                ValueError,
+                "too small for coordinates with 2 decimals",
+            ),
+            (
+                {"crs": 32618, "region": (10, 0, 0, 10)},
+                ValueError,
+                "a bounding box in a projected crs= is in its coordinates",
+            ),
+        ],
+    )
+    def test_invalid(self, kwargs, error, message):
+        pytest.importorskip("pyproj")
+        with pytest.raises(error, match=message):
+            geo_field(**kwargs)
+
+    def test_size_in_the_crs_unit(self):
+        pytest.importorskip("pyproj")
+        # (more than 90, which would be too large in degrees)
+        field = geo_field(types="Polygon", size=500, crs=3978)
+        df = pb.generate_dataset(pb.Schema(g=field), n=100, seed=2, country="CA")
+        for g in _geometries(df["g"].to_list()):
+            xmin, ymin, xmax, ymax = g.bounds
+            assert 100 < max(xmax - xmin, ymax - ymin) <= 500
+
+    @pytest.mark.parametrize("geom_type", GEO_TYPES)
+    def test_valid_and_simple_with_two_decimals(self, geom_type):
+        pytest.importorskip("pyproj")
+        schema = pb.Schema(
+            g=geo_field(types=geom_type, crs="EPSG:3978", n_points=(3, 12)),
+            h=geo_field(types=geom_type, crs="EPSG:3978", size=20, n_points=(3, 6), format="wkb"),
+        )
+        df = pb.generate_dataset(schema, n=300, seed=3, country="CA")
+        for column in ("g", "h"):
+            geometries = _geometries(df[column].to_list())
+            assert all(g.geom_type == geom_type for g in geometries)
+            assert shapely.is_valid(geometries).all()
+            assert shapely.is_simple(geometries).all()
+            assert _at_most_two_decimals(geometries)
+
+    def test_near_the_row_city(self):
+        gpd = pytest.importorskip("geopandas")
+        schema = pb.Schema(
+            city=pb.string_field(preset="city"),
+            location=geo_field(crs="EPSG:32632"),
+        )
+        df = pb.generate_dataset(schema, n=50, seed=23, country="DE")
+        points = gpd.GeoSeries.from_wkt(df["location"].to_list(), crs=32632).to_crs(4326)
+        # (the points, moved back to longitude and latitude, are in Germany)
+        lon_lat = pl.DataFrame({"lon": points.x.to_list(), "lat": points.y.to_list()})
+        validation = pb.Validate(data=lon_lat).col_vals_geo_in_region(
+            columns=pb.geo.point(lon="lon", lat="lat"), region="DE"
+        )
+        assert _all_pass(validation.interrogate())
+
+    def test_country_region(self):
+        pytest.importorskip("geopandas")
+        schema = pb.Schema(
+            g=geo_field(types=["Point", "Polygon", "MultiLineString"], region="CA", crs=3978),
+        )
+        gdf = pb.generate_dataset(schema, n=200, seed=11, output="geopandas")
+        assert gdf.crs.to_epsg() == 3978
+        assert gdf.geometry.is_valid.all()
+        validation = pb.Validate(data=gdf.to_crs(4326)).col_vals_geo_in_region(
+            columns="g", region="CA"
+        )
+        assert _all_pass(validation.interrogate())
+
+    @pytest.mark.parametrize(
+        "region",
+        [
+            (478_000, 4_277_000, 498_000, 4_297_000),
+            "POLYGON ((478000 4277000, 498000 4277000, 488000 4297000, 478000 4277000))",
+        ],
+    )
+    def test_regions_in_the_crs_coordinates(self, region):
+        pytest.importorskip("pyproj")
+        schema = pb.Schema(
+            g=geo_field(types=["Point", "Polygon", "LineString"], region=region, crs=32629)
+        )
+        df = pb.generate_dataset(schema, n=100, seed=5)
+        validation = (
+            pb.Validate(data=df)
+            .col_geo_crs_match(columns="g", crs="EPSG:32629")
+            .col_vals_geo_valid(columns="g", format="wkt")
+            .col_vals_geo_in_region(columns="g", region=region, format="wkt")
+            .interrogate()
+        )
+        assert _all_pass(validation)
+
+    def test_seeded(self):
+        pytest.importorskip("pyproj")
+        schema = pb.Schema(g=geo_field(types=list(GEO_TYPES), region="PT", crs=32629))
+        first = pb.generate_dataset(schema, n=30, seed=7)
+        assert first.equals(pb.generate_dataset(schema, n=30, seed=7))
+        assert not first.equals(pb.generate_dataset(schema, n=30, seed=8))
+
+    def test_polars_keeps_the_crs(self):
+        pytest.importorskip("pyproj")
+        from pointblank._geo import column_crs
+
+        schema = pb.Schema(a=geo_field(crs=32629), b=geo_field(), c=geo_field(crs=4269))
+        df = pb.generate_dataset(schema, n=5, seed=1, country="PT")
+        assert column_crs(df, "a") == "EPSG:32629"
+        assert column_crs(df, "b") is None
+        assert column_crs(df, "c") == "EPSG:4269"
+        # (the other formats have nowhere to keep it)
+        assert pb.generate_dataset(schema, n=5, seed=1, country="PT", output="pandas") is not None
+
+    def test_not_placed(self):
+        pytest.importorskip("pyproj")
+        schema = pb.Schema(g=geo_field(types="Polygon", region=(0, 0, 10, 10), crs=32629))
+        with pytest.raises(ValueError, match="couldn't place a Polygon of size=1000.0"):
+            pb.generate_dataset(schema, n=1, seed=1)
+
+    def test_needs_shapely(self):
+        pytest.importorskip("pyproj")
+        schema = pb.Schema(g=geo_field(crs=32629))
+        with _no_shapely(), pytest.raises(ImportError, match="for a projected crs="):
+            pb.generate_dataset(schema, n=1, seed=1)
+
+
+class TestGeoPandasOutput:
+    def test_geodataframe(self):
+        gpd = pytest.importorskip("geopandas")
+        schema = pb.Schema(
+            id=pb.int_field(dtype="Int32", min_val=1, max_val=9),
+            name=pb.string_field(preset="city"),
+            zone=geo_field(types="Polygon", crs="EPSG:32629", region="PT"),
+            site=geo_field(format="wkb", nullable=True, null_probability=0.5),
+        )
+        gdf = pb.generate_dataset(schema, n=40, seed=23, output="geopandas", country="PT")
+        assert isinstance(gdf, gpd.GeoDataFrame)
+        assert list(gdf.columns) == ["id", "name", "zone", "site"]
+        assert gdf.geometry.name == "zone"
+        assert gdf.crs.to_epsg() == 32629
+        assert isinstance(gdf["site"], gpd.GeoSeries) and gdf["site"].crs.to_epsg() == 4326
+        assert 5 < gdf["site"].isna().sum() < 35
+        assert str(gdf["id"].dtype) == "int32"
+        # (the same geometries as the other formats)
+        df = pb.generate_dataset(schema, n=40, seed=23, country="PT")
+        assert gdf["zone"].to_wkt().tolist() == df["zone"].to_list()
+
+    def test_steps_find_the_crs(self):
+        pytest.importorskip("geopandas")
+        schema = pb.Schema(g=geo_field(types="Polygon", region="NZ", size=0.2))
+        gdf = pb.generate_dataset(schema, n=30, seed=4, output="geopandas")
+        validation = (
+            pb.Validate(data=gdf)
+            .col_geo_crs_match(columns="g", crs=4326)
+            .col_vals_geo_valid(columns="g")
+            .col_vals_geo_in_region(columns="g", region="NZ")
+            .interrogate()
+        )
+        assert _all_pass(validation)
+
+    def test_generator_values(self):
+        pytest.importorskip("geopandas")
+        values = iter(["POINT (1 2)", shapely.Point(3, 4), shapely.to_wkb(shapely.Point(5, 6))])
+        schema = pb.Schema(g=geo_field(generator=lambda: next(values)))
+        gdf = pb.generate_dataset(schema, n=3, seed=1, output="geopandas")
+        assert gdf.geometry.to_wkt().tolist() == ["POINT (1 2)", "POINT (3 4)", "POINT (5 6)"]
+
+        schema = pb.Schema(g=geo_field(generator=lambda: "POINT (1"))
+        with pytest.raises(ValueError, match="Column 'g' got the value 'POINT \\(1'"):
+            pb.generate_dataset(schema, n=1, seed=1, output="geopandas")
+
+    def test_needs_a_geometry_field(self):
+        pytest.importorskip("geopandas")
+        with pytest.raises(ValueError, match="needs a geometry column"):
+            pb.generate_dataset(pb.Schema(a=pb.int_field()), n=2, output="geopandas")
+
+    def test_needs_geopandas(self):
+        with mock.patch(
+            "pointblank.generate.generators._is_lib_present",
+            side_effect=lambda name: name != "geopandas",
+        ):
+            with pytest.raises(ImportError, match="`pip install geopandas`"):
+                pb.generate_dataset(pb.Schema(g=geo_field()), n=2, output="geopandas")
+
+    def test_schema_generate(self):
+        gpd = pytest.importorskip("geopandas")
+        gdf = pb.Schema(g=geo_field()).generate(n=3, seed=1, output="geopandas")
+        assert isinstance(gdf, gpd.GeoDataFrame) and len(gdf) == 3
+
+
+# ---------------------------------------------------------------------------
 # `schema_from_tbl()` of geometry and coordinate columns
 # ---------------------------------------------------------------------------
 
@@ -504,6 +735,7 @@ class TestSchemaFromGeometry:
         pb.generate_dataset(pb.Schema(g=g), n=5, seed=1)
 
     def test_projected_coordinates(self):
+        # (with no CRS, coordinates that aren't longitude and latitude get no box and no size)
         polygon = shapely.from_wkt(
             "POLYGON ((500000 4000000, 501000 4000000, 501000 4001000, 500000 4000000))"
         )
@@ -511,6 +743,38 @@ class TestSchemaFromGeometry:
         g = _field(pb.schema_from_tbl(df), "g")
         assert g.types == "Polygon" and g.region is None and g.size is None
         assert g.n_points == (3, 3)
+        assert g.crs is None
+
+    def test_geopandas_in_a_projected_crs(self):
+        gpd = pytest.importorskip("geopandas")
+        zones = pb.load_dataset("service_zones", tbl_type="geopandas").to_crs(3978)
+        field = _field(pb.schema_from_tbl(zones), "geometry")
+        assert field.crs == "EPSG:3978"
+        assert 10_000 < field.size < 1_000_000
+        xmin, ymin, xmax, ymax = field.region
+        bounds = zones.total_bounds
+        assert (xmin, ymin) == pytest.approx(bounds[:2], abs=0.01)
+        assert (xmax, ymax) == pytest.approx(bounds[2:], abs=0.01)
+
+        regenerated = pb.generate_dataset(
+            pb.Schema(geometry=field), n=30, seed=1, output="geopandas"
+        )
+        assert isinstance(regenerated, gpd.GeoDataFrame)
+        validation = (
+            pb.Validate(data=regenerated)
+            .col_geo_crs_match(columns="geometry", crs=3978)
+            .col_vals_geo_valid(columns="geometry")
+            .col_vals_geo_in_region(columns="geometry", region=field.region)
+            .interrogate()
+        )
+        assert _all_pass(validation)
+
+    def test_lon_lat_crs_is_kept_unless_wgs84(self):
+        gpd = pytest.importorskip("geopandas")
+        gdf = gpd.GeoDataFrame(geometry=gpd.GeoSeries.from_wkt(["POINT (1 2)"]), crs=4326)
+        assert _field(pb.schema_from_tbl(gdf), "geometry").crs is None
+        field = _field(pb.schema_from_tbl(gdf.set_crs(4269, allow_override=True)), "geometry")
+        assert field.crs == "EPSG:4269" and field.region == (0.99, 1.99, 1.01, 2.01)
 
     def test_other_binary_and_wkt_stay(self):
         df = pl.DataFrame({"blob": [b"abc", b"def"], "wkt": ["POINT (1 2)", "POINT (3 4)"]})
@@ -635,6 +899,7 @@ def _geometry_table(kind, wkts):
 class TestHelpers:
     def test_number_text(self):
         assert geo_gen._number_text(1.0) == "1"
+        assert geo_gen._number_text(500123.456, 2) == "500123.46"
         assert geo_gen._number_text(-0.5) == "-0.5"
         assert geo_gen._number_text(12.3456789) == "12.345679"
         assert geo_gen._number_text(geo_gen._round(-0.0000001)) == "0"

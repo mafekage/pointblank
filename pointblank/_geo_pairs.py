@@ -16,6 +16,12 @@ found first:
 - **in PostGIS**, by joining them on `ST_DWithin()` with a distance of 0, which can use the
   column's GiST index (and, unlike `ST_Intersects()`, which GEOS computes, doesn't raise an error
   for an invalid polygon, such as one whose boundary crosses itself);
+- **in BigQuery**, a `GEOGRAPHY` column, as in PostGIS, by `ST_DWITHIN()`, which BigQuery runs as a
+  spatial join; a geography is on a sphere, with its edges as geodesics, so the distances and the
+  lengths are in metres and the areas in square metres, where the other backends give those of the
+  column's coordinates (and BigQuery has no `ST_CollectionExtract()`, `ST_GeometryN()`,
+  `ST_Points()`, or `ST_IsSimple()`, so the parts and the points are taken from `ST_DUMP()` and
+  `ST_POINTN()`, and a line is checked against itself by joining its own segments);
 - **in PySpark**, on the executors, in groups of the distinct geometries near each other (see
   `pointblank._geo_spark`), each checked with the `STRtree` of the in-memory path. The dangles,
   the crossings, the near copies, and the isolated geometries are found in the same way, each
@@ -33,7 +39,8 @@ polygon shared by more than one row (whose copies all fail, and give the same ed
 `coverage_invalid_edges()` in memory, DuckDB's `ST_CoverageInvalidEdges()` of a list of them (from
 DuckDB 1.5; DuckDB 1.2 takes the lookup path), and PostGIS's window function of the same name (from
 PostGIS 3.4 with GEOS 3.12, and the lookup path before them). A PySpark DataFrame takes the lookup
-path, since the coverage is of all the polygons at once.
+path, since the coverage is of all the polygons at once, and so does a BigQuery `GEOGRAPHY`, since
+BigQuery has no coverage function.
 
 With `match_vertices=False`, the overlaps are found as for `col_vals_geo_not_overlapping()`, and
 kept if the intersection is left with an area when it's shrunk by the snapping distance (the
@@ -47,14 +54,14 @@ gap's width.
 
 The near copies of `col_vals_geo_not_stacked(within=)` are found as the overlaps are: the pairs of
 distinct geometries within `within` of each other (by `dwithin` in the `STRtree`, by the bounds
-grown by `within` in DuckDB, and by `ST_DWithin()` in PostGIS) are kept if each geometry's buffer
-of `within` covers the other (two points by their distance), and each geometry counts the rows of
-the ones it's near, with its own.
+grown by `within` in DuckDB, and by `ST_DWithin()` in PostGIS and BigQuery) are kept if each
+geometry's buffer of `within` covers the other (two points by their distance; in BigQuery, by
+`ST_HAUSDORFFDWITHIN()`), and each geometry counts the rows of the ones it's near, with its own.
 
 The rows near each geometry of `col_vals_geo_not_isolated()` (when the column has a geometry that
-isn't a point; points take the grid join of `_geo_steps.py`) are found from the same pairs, kept
-by their distance, once each geometry is made valid (a line of one point becomes a point, which
-`dwithin` and `ST_DWithin()` would otherwise miss).
+isn't a point, or is a BigQuery `GEOGRAPHY`; points take the grid join of `_geo_steps.py`) are
+found from the same pairs, kept by their distance, once each geometry is made valid (a line of one
+point becomes a point, which `dwithin` and `ST_DWithin()` would otherwise miss).
 
 The dangles are found from the ends of the parts of the distinct lines (other than closed parts,
 and the lines shared by more than one row, which touch their copies): each end is paired with the
@@ -90,6 +97,7 @@ import narwhals as nw
 from narwhals.dependencies import is_polars_lazyframe
 
 from pointblank._geo import (
+    ROW_SQL_BACKENDS,
     SQL,
     SQL_BACKENDS,
     Geometries,
@@ -99,6 +107,7 @@ from pointblank._geo import (
     sql_function,
     with_geo_values,
 )
+from pointblank._geo_sedona import as_sedona_wkb
 from pointblank._geo_steps import (
     COUNT_COLUMN,
     KEY_COLUMN,
@@ -117,6 +126,8 @@ from pointblank._geo_steps import (
     _sql_coordinate,
     _sql_geometry,
     _sql_geometry_keys,
+    _sql_no_geometry,
+    _sql_point_on_surface,
     _sql_type_name,
     _st,
     _with_countries,
@@ -149,6 +160,15 @@ _PAIR_COLUMNS = {REASON_COLUMN: "string", _ROWS_COLUMN: "int64", _COPY_COLUMN: "
 _A = "pb_geo_a_"
 _B = "pb_geo_b_"
 _KEY_COLUMN = "pb_geo_key_"
+
+# The backends whose rows are joined to the distinct geometries on `ST_DWithin()` of the column
+# itself (of a distance of 0 to find those that meet), rather than on their bounds: PostGIS, for
+# the column's GiST index, and BigQuery
+_DWITHIN_BACKENDS = ("postgres", "bigquery")
+
+# The distance (in metres) within which a point where BigQuery finds two lines meet is taken to be
+# a vertex (or an end) of one of them, since BigQuery computes the point
+_BIGQUERY_SNAP = 1e-6
 
 
 # ---------------------------------------------------------------------------------------------
@@ -347,13 +367,7 @@ def _sql_overlaps(
     G = dt.geometry
     raw = native[column]
     geometry = _sql_geometry(raw, backend)
-    if backend == "postgres":
-        # (EWKB keeps the SRID, which PostGIS needs to compare geometries)
-        key_of = _st("ST_AsEWKB", (G,), dt.binary)
-        from_key = _st("ST_GeomFromEWKB", (dt.binary,), G)
-    else:
-        key_of = lambda g: _sql_wkb(g, backend)  # noqa: E731
-        from_key = _st("ST_GeomFromWKB", (dt.binary,), G)
+    key_of, from_key = _sql_keys(backend)
     is_valid = _st("ST_IsValid", (G,), dt.boolean)
     make_valid = _st("ST_MakeValid", (G,), G)
     extract = _st("ST_CollectionExtract", (G, dt.int32), G)
@@ -362,8 +376,7 @@ def _sql_overlaps(
     touches = _st("ST_Touches", (G, G), dt.boolean)
     intersection = _st("ST_Intersection", (G, G), G)
     area_of = _st("ST_Area", (G,), dt.float64)
-    point_on_surface = _st("ST_PointOnSurface", (G,), G)
-    no_geometry = ibis.null(G)
+    no_geometry = _sql_no_geometry(backend)
     no_bound = ibis.null("float64")
 
     def polygonal(g: Any) -> Any:
@@ -372,11 +385,16 @@ def _sql_overlaps(
         return (~is_empty & is_polygon).fill_null(False)
 
     def fixed(g: Any) -> Any:
-        # (an invalid polygon is made valid, and kept to its polygons, as in `_polygonal()`)
+        # (an invalid polygon is made valid, and kept to its polygons, as in `_polygonal()`; a
+        # BigQuery geography is always valid)
+        if backend == "bigquery":
+            return g
         return ibis.ifelse(is_valid(g), g, extract(make_valid(g), ibis.literal(3, type="int32")))
 
     def bounds(g: Any, usable: Any, prefix: str) -> dict[str, Any]:
         # (the bounds of a geometry that isn't checked are null, so it's never joined)
+        if backend in _DWITHIN_BACKENDS:
+            return {}
         return {
             f"{prefix}{name}": ibis.ifelse(
                 usable, sql_function(backend, name, "float64")(g), no_bound
@@ -406,12 +424,12 @@ def _sql_overlaps(
         f"{_B}g": ibis.ifelse(b_usable, fixed(geometry), no_geometry),
         **bounds(geometry, b_usable, _B),
     }
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         # (the column itself, for its GiST index, if it isn't a geography)
         b_columns[f"{_B}join"] = raw if raw.type().geotype != "geography" else geometry
     b = native.select(**b_columns)
 
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         # (the column is the raw geometry, which may be invalid, so the join is on a distance of
         # 0, which PostGIS computes itself: `ST_Intersects()` raises GEOS's `TopologyException`)
         on = [within(a[f"{_A}g"], b[f"{_B}join"], ibis.literal(0.0))]
@@ -493,8 +511,8 @@ def _sql_overlaps(
             .order_by([ibis.desc("pb_geo_area_"), f"{_A}k", f"{_B}k"])
             .limit(STACKED_SHOWN + 1)
         )
-        inside = point_on_surface(
-            intersection(fixed(from_key(top[f"{_A}k"])), fixed(from_key(top[f"{_B}k"])))
+        inside = _sql_point_on_surface(
+            intersection(fixed(from_key(top[f"{_A}k"])), fixed(from_key(top[f"{_B}k"]))), backend
         )
         found = top.select(
             "pb_geo_area_",
@@ -599,6 +617,7 @@ def _listed_pairs(
     return listed
 
 
+@as_sedona_wkb
 def interrogate_geo_not_overlapping(
     tbl: Any, column: str, max_overlap: float, format: str | None, na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -630,7 +649,7 @@ def interrogate_geo_not_overlapping(
         backend = ibis.get_backend(nw_tbl.to_native()).name
 
     found: dict[str, Any] = {}
-    if backend in SQL_BACKENDS:
+    if backend in ROW_SQL_BACKENDS:
         results, largest_overlaps = _sql_overlaps(nw_tbl.to_native(), column, backend, max_overlap)
         results = nw.from_native(results)
     else:
@@ -703,7 +722,8 @@ def interrogate_geo_not_overlapping(
         "n_empty": counts.get("empty", 0),
         "n_undecodable": counts.get("undecodable", 0),
         "n_not_polygon": counts.get("not_polygon", 0),
-        "geographic": is_geographic(crs),
+        # (BigQuery's areas are in square metres)
+        "geographic": is_geographic(crs) and backend != "bigquery",
         "crs": crs_label(crs),
     }
     results = results.drop([UNUSABLE_COLUMN, _STATUS_COLUMN, _ROWS_COLUMN, _COPY_COLUMN])
@@ -1383,7 +1403,7 @@ def _sql_unmatched_coverage(
     length_of = _st("ST_Length", (G,), dt.float64)
     perimeter_of = _st("ST_Perimeter", (G,), dt.float64)
     is_empty = sql_function(backend, "is_empty", "boolean")
-    no_geometry = ibis.null(G)
+    no_geometry = _sql_no_geometry(backend)
     no_bound = ibis.null("float64")
     one, no_number = ibis.literal(1, type="int64"), ibis.null("int64")
 
@@ -1725,6 +1745,7 @@ def _sql_unmatched_coverage(
     return results, listed
 
 
+@as_sedona_wkb
 def interrogate_geo_coverage(
     tbl: Any,
     column: str,
@@ -2103,16 +2124,29 @@ def _sql_keys(backend: str) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]
     if backend == "postgres":
         # (EWKB keeps the SRID, which PostGIS needs to compare geometries)
         return _st("ST_AsEWKB", (G,), dt.binary), _st("ST_GeomFromEWKB", (dt.binary,), G)
-    return lambda g: _sql_wkb(g, backend), _st("ST_GeomFromWKB", (dt.binary,), G)
+    from_wkb = "ST_GEOGFROMWKB" if backend == "bigquery" else "ST_GeomFromWKB"
+    return lambda g: _sql_wkb(g, backend), _st(from_wkb, (dt.binary,), G)
+
+
+def _sql_location_key(geometry: Any, backend: str) -> Any:
+    """
+    The key of a geometry's location, in the database, as `col_vals_geo_not_stacked()` gives it
+    (in BigQuery, which has no `ST_Normalize()`, the geometry's WKB as hex).
+    """
+    import ibis.expr.datatypes as dt
+
+    if backend == "bigquery":
+        return _st("TO_HEX", (dt.binary,), dt.string)(_sql_wkb(geometry, backend))
+    return _sql_geometry_keys(geometry, backend, None)[KEY_COLUMN]
 
 
 def _sql_pairs_within(native: Any, column: str, backend: str, within: float) -> Any:
     """
     The pairs of the distinct geometries of a column (`_A`, by their keys, with their numbers of
     rows in `{_A}n`) and its rows (`_B`) that may be within `within` of each other: by their bounds
-    grown by `within` in DuckDB, and by `ST_DWithin()` in PostGIS. Each side has its key (`k`), its
-    geometry, made valid (`g`), and whether it's a point (`point`); an empty geometry is never
-    paired.
+    grown by `within` in DuckDB, and by `ST_DWithin()` in PostGIS (and in BigQuery, whose pairs are
+    all within `within`, in metres). Each side has its key (`k`), its geometry, made valid (`g`),
+    and whether it's a point (`point`); an empty geometry is never paired.
     """
     import ibis
     import ibis.expr.datatypes as dt
@@ -2125,7 +2159,7 @@ def _sql_pairs_within(native: Any, column: str, backend: str, within: float) -> 
     make_valid = _st("ST_MakeValid", (G,), G)
     d_within = _st("ST_DWithin", (G, G, dt.float64), dt.boolean)
     is_empty = sql_function(backend, "is_empty", "boolean")
-    no_geometry = ibis.null(G)
+    no_geometry = _sql_no_geometry(backend)
     no_bound = ibis.null("float64")
     d = ibis.literal(float(within), type="float64")
 
@@ -2133,10 +2167,10 @@ def _sql_pairs_within(native: Any, column: str, backend: str, within: float) -> 
         # (the geometry, made valid, its bounds, and whether it's a point; all null for a geometry
         # that isn't checked, so it's never joined)
         usable = (~is_empty(g)).fill_null(False)
+        # (a BigQuery geography is always valid)
+        valid = g if backend == "bigquery" else ibis.ifelse(is_valid(g), g, make_valid(g))
         return {
-            f"{prefix}g": ibis.ifelse(
-                usable, ibis.ifelse(is_valid(g), g, make_valid(g)), no_geometry
-            ),
+            f"{prefix}g": ibis.ifelse(usable, valid, no_geometry),
             f"{prefix}point": ibis.ifelse(
                 usable, _sql_type_name(g, backend) == "point", ibis.null("boolean")
             ),
@@ -2159,12 +2193,12 @@ def _sql_pairs_within(native: Any, column: str, backend: str, within: float) -> 
 
     # Every row (with no `group_by()`, which would make DuckDB 1.5 plan both sides on a CTE)
     b_columns = {f"{_B}k": key_of(geometry), **side(geometry, _B)}
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         # (the column itself, for its GiST index, if it isn't a geography)
         b_columns[f"{_B}join"] = raw if raw.type().geotype != "geography" else geometry
     b = native.select(**b_columns)
 
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         on = [d_within(a[f"{_A}g"], b[f"{_B}join"], d)]
     else:
         on = [
@@ -2214,11 +2248,17 @@ def _sql_with_counts(native: Any, column: str, backend: str, summed: Any) -> Any
 
 def _sql_near_copies(
     native: Any, column: str, backend: str, within: float, max_rows: int
-) -> tuple[Any, Callable[[int], list[tuple[str, int]]]]:
+) -> tuple[
+    Any,
+    Callable[[int], list[tuple[str, int]]],
+    Callable[[list[str]], Callable[[str, str], bool]],
+]:
     """
-    The table with the columns of `_near_copies()`, in the database, and a function that gives
-    the `n` geometries with the most rows near them, over `max_rows` (see `spread_out()`), by their
-    keys.
+    The table with the columns of `_near_copies()`, in the database, a function that gives the `n`
+    geometries with the most rows near them, over `max_rows` (see `spread_out()`), by their keys,
+    and one that gives whether two of them are near each other. In BigQuery, a geography is near
+    another by `ST_HAUSDORFFDWITHIN()`, in metres, and so are those that the note lists, which are
+    paired in BigQuery when they're fetched.
     """
     import ibis
     import ibis.expr.datatypes as dt
@@ -2228,35 +2268,69 @@ def _sql_near_copies(
     distance = _st("ST_Distance", (G, G), dt.float64)
     buffer = _st("ST_Buffer", (G, dt.float64), G)
     covers = _st("ST_Covers", (G, G), dt.boolean)
+    # (whether each geography is within `within` of every point of the other, as the buffers test
+    # it; for two points, their distance)
+    hausdorff_within = _st("ST_HAUSDORFFDWITHIN", (G, G, dt.float64), dt.boolean)
     d = ibis.literal(float(within), type="float64")
 
     joined = _sql_pairs_within(native, column, backend, within)
     ga, gb = joined[f"{_A}g"], joined[f"{_B}g"]
+    same = joined[f"{_A}k"] == joined[f"{_B}k"]
     # (the test is a column after the join, not a filter, which DuckDB would push into it)
-    near = ibis.cases(
-        (joined[f"{_A}k"] == joined[f"{_B}k"], True),
-        (joined[f"{_A}point"] & joined[f"{_B}point"], distance(ga, gb) <= d),
-        else_=covers(buffer(ga, d), gb) & covers(buffer(gb, d), ga),
-    )
+    if backend == "bigquery":
+        near = ibis.cases((same, True), else_=hausdorff_within(ga, gb, d))
+    else:
+        near = ibis.cases(
+            (same, True),
+            (joined[f"{_A}point"] & joined[f"{_B}point"], distance(ga, gb) <= d),
+            else_=covers(buffer(ga, d), gb) & covers(buffer(gb, d), ga),
+        )
     summed = _sql_near_counts(joined, near)
+    near_pairs: set[tuple[str, str]] = set()
 
     def fetch(limit: int) -> list[tuple[str, int]]:
         # (by the key of each location, as `col_vals_geo_not_stacked()` gives it, which ties are
         # in the order of)
         over = summed.filter(summed[COUNT_COLUMN] > max_rows)
         keyed = over.select(
+            f"{_A}k",
             COUNT_COLUMN,
-            pb_geo_text_=_sql_geometry_keys(from_key(over[f"{_A}k"]), backend, None)[KEY_COLUMN],
+            pb_geo_text_=_sql_location_key(from_key(over[f"{_A}k"]), backend),
         )
-        top = (
-            keyed.order_by([ibis.desc(COUNT_COLUMN), "pb_geo_text_"])
-            .limit(limit)
-            .to_pyarrow()
-            .to_pylist()
-        )
-        return [(row["pb_geo_text_"], int(row[COUNT_COLUMN])) for row in top]
+        top = keyed.order_by([ibis.desc(COUNT_COLUMN), "pb_geo_text_"]).limit(limit)
+        found = top.select(COUNT_COLUMN, "pb_geo_text_").to_pyarrow().to_pylist()
+        if backend == "bigquery":
+            near_pairs.clear()
+            near_pairs.update(_sql_near_pairs(top, from_key, hausdorff_within, d))
+        return [(row["pb_geo_text_"], int(row[COUNT_COLUMN])) for row in found]
 
-    return _sql_with_counts(native, column, backend, summed), fetch
+    def near_of(keys: list[str]) -> Callable[[str, str], bool]:
+        if backend != "bigquery":
+            return _near_keys(keys, within)
+        return lambda a, b: a == b or (min(a, b), max(a, b)) in near_pairs
+
+    return _sql_with_counts(native, column, backend, summed), fetch, near_of
+
+
+def _sql_near_pairs(
+    top: Any, from_key: Callable[[Any], Any], near: Callable[..., Any], d: Any
+) -> list[tuple[str, str]]:
+    """
+    The pairs of the geometries that `fetch()` of `_sql_near_copies()` gives (`top`, by the text
+    of their keys, each pair in order) that are `near` each other, in the database.
+    """
+    left = top.select(pb_geo_l_k_=top[f"{_A}k"], pb_geo_l_text_=top.pb_geo_text_)
+    right = top.view()
+    right = right.select(pb_geo_r_k_=right[f"{_A}k"], pb_geo_r_text_=right.pb_geo_text_)
+    pairs = left.join(
+        right,
+        [
+            left.pb_geo_l_text_ < right.pb_geo_r_text_,
+            near(from_key(left.pb_geo_l_k_), from_key(right.pb_geo_r_k_), d),
+        ],
+    )
+    found = pairs.select("pb_geo_l_text_", "pb_geo_r_text_").to_pyarrow().to_pylist()
+    return [(row["pb_geo_l_text_"], row["pb_geo_r_text_"]) for row in found]
 
 
 def near_copies(
@@ -2276,11 +2350,13 @@ def near_copies(
 
         backend = ibis.get_backend(nw_tbl.to_native()).name
 
-    if backend in SQL_BACKENDS:
-        results, fetch = _sql_near_copies(nw_tbl.to_native(), column, backend, within, max_rows)
+    if backend in ROW_SQL_BACKENDS:
+        results, fetch, near_of = _sql_near_copies(
+            nw_tbl.to_native(), column, backend, within, max_rows
+        )
 
         def locations() -> list[dict[str, Any]]:
-            return _spread_out_geometries(fetch, lambda keys: _near_keys(keys, within), in_lon_lat)
+            return _spread_out_geometries(fetch, near_of, in_lon_lat)
 
         return nw.from_native(results), locations
 
@@ -2437,7 +2513,7 @@ def _sql_isolated(
         g = from_key(few[f"{_A}k"])
         keyed = few.select(
             COUNT_COLUMN,
-            pb_geo_text_=_sql_geometry_keys(g, backend, None)[KEY_COLUMN],
+            pb_geo_text_=_sql_location_key(g, backend),
             pb_geo_x_=x_min(g),
             pb_geo_y_=y_min(g),
         )
@@ -2486,7 +2562,7 @@ def isolated_counts(
 
         backend = ibis.get_backend(nw_tbl.to_native()).name
 
-    if backend in SQL_BACKENDS:
+    if backend in ROW_SQL_BACKENDS:
         results, fetch = _sql_isolated(nw_tbl.to_native(), column, backend, max_distance, min_rows)
 
         def locations() -> tuple[int, list[dict[str, Any]]]:
@@ -2692,13 +2768,7 @@ def _sql_dangles(native: Any, column: str, backend: str, tolerance: float) -> An
     G = dt.geometry
     raw = native[column]
     geometry = _sql_geometry(raw, backend)
-    if backend == "postgres":
-        # (EWKB keeps the SRID, which PostGIS needs to compare geometries)
-        key_of = _st("ST_AsEWKB", (G,), dt.binary)
-        from_key = _st("ST_GeomFromEWKB", (dt.binary,), G)
-    else:
-        key_of = lambda g: _sql_wkb(g, backend)  # noqa: E731
-        from_key = _st("ST_GeomFromWKB", (dt.binary,), G)
+    key_of, from_key = _sql_keys(backend)
     intersects = _st("ST_Intersects", (G, G), dt.boolean)
     distance = _st("ST_Distance", (G, G), dt.float64)
     d_within = _st("ST_DWithin", (G, G, dt.float64), dt.boolean)
@@ -2706,7 +2776,7 @@ def _sql_dangles(native: Any, column: str, backend: str, tolerance: float) -> An
     end_point = _st("ST_EndPoint", (G,), G)
     is_closed = _st("ST_IsClosed", (G,), dt.boolean)
     is_empty = sql_function(backend, "is_empty", "boolean")
-    no_geometry = ibis.null(G)
+    no_geometry = _sql_no_geometry(backend)
     no_bound = no_distance = ibis.null("float64")
     t = ibis.literal(float(tolerance), type="float64")
 
@@ -2715,29 +2785,7 @@ def _sql_dangles(native: Any, column: str, backend: str, tolerance: float) -> An
         return (~is_empty(g) & is_line).fill_null(False)
 
     def parts_of(table: Any, line: str, kept: list[str], prefix: str) -> Any:
-        # (each part of the lines of `line`, with its number from 1, in the order that
-        # `shapely.get_parts()` gives them in)
-        if backend == "postgres":
-            count_parts = _st("ST_NumGeometries", (G,), dt.int64)
-            geometry_n = _st("ST_GeometryN", (G, dt.int32), G)
-            numbered = table.select(
-                *kept,
-                line,
-                **{f"{prefix}part": ibis.range(1, count_parts(table[line]) + 1, 1).unnest()},
-            )
-            part = numbered[f"{prefix}part"]
-            return numbered.select(
-                *kept,
-                f"{prefix}part",
-                **{f"{prefix}g": geometry_n(numbered[line], part.cast("int32"))},
-            )
-        dump = _st("ST_Dump", (G,), _dump_type())
-        dumped = table.select(*kept, pb_geo_u_=dump(table[line]).unnest())
-        u = dumped.pb_geo_u_
-        return dumped.select(
-            *kept,
-            **{f"{prefix}part": ibis.coalesce(u.path[0], 1).cast("int64"), f"{prefix}g": u.geom},
-        )
+        return _sql_part_rows(table, line, kept, prefix, backend)
 
     # The ends of the parts that aren't closed of the distinct lines of one row (a line of more
     # than one row meets its copies), rebuilt from their keys; with no filter, whose estimate
@@ -2767,11 +2815,11 @@ def _sql_dangles(native: Any, column: str, backend: str, tolerance: float) -> An
     a = ends.mutate(**{f"{_A}x": ends[f"{_A}p"].x(), f"{_A}y": ends[f"{_A}p"].y()})
 
     # Every row (with no `group_by()`, which would make DuckDB 1.5 plan both sides on a CTE): in
-    # DuckDB, its parts, joined to the ends on their bounds grown by `tolerance`; in PostGIS, its
-    # line, joined on `ST_DWithin()` of the column itself, for its GiST index (if it isn't a
-    # geography), and split into its parts after the join
+    # DuckDB, its parts, joined to the ends on their bounds grown by `tolerance`; in PostGIS (and
+    # BigQuery), its line, joined on `ST_DWithin()` of the column itself, for its GiST index (if
+    # it isn't a geography), and split into its parts after the join
     b_line = ibis.ifelse(lines(geometry), geometry, no_geometry)
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         join = raw if raw.type().geotype != "geography" else geometry
         b = native.select(**{f"{_B}k": key_of(geometry), f"{_B}line": b_line, f"{_B}join": join})
         rows = a.join(b, [d_within(a[f"{_A}p"], b[f"{_B}join"], t)])
@@ -2867,6 +2915,7 @@ def _sql_dangles(native: Any, column: str, backend: str, tolerance: float) -> An
     )
 
 
+@as_sedona_wkb
 def interrogate_geo_not_dangling(
     tbl: Any, column: str, tolerance: float, format: str | None, na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -2896,7 +2945,7 @@ def interrogate_geo_not_dangling(
 
         backend = ibis.get_backend(nw_tbl.to_native()).name
 
-    if backend in SQL_BACKENDS:
+    if backend in ROW_SQL_BACKENDS:
         results = nw.from_native(_sql_dangles(nw_tbl.to_native(), column, backend, tolerance))
     else:
         results = with_geo_values(
@@ -2952,7 +3001,8 @@ def interrogate_geo_not_dangling(
         "n_empty": counts.get("empty", 0),
         "n_undecodable": counts.get("undecodable", 0),
         "n_not_line": counts.get("not_line", 0),
-        "geographic": is_geographic(crs),
+        # (BigQuery's distances and lengths are in metres)
+        "geographic": is_geographic(crs) and backend != "bigquery",
         "crs": crs_label(crs),
     }
     results = results.drop([UNUSABLE_COLUMN, _STATUS_COLUMN, _ENDS_COLUMN])
@@ -3254,20 +3304,22 @@ def _sql_part_rows(table: Any, column: str, kept: list[str], prefix: str, backen
     import ibis.expr.datatypes as dt
 
     G = dt.geometry
-    if backend == "postgres":
+    if backend in ("postgres", "bigquery"):
         count_parts = _st("ST_NumGeometries", (G,), dt.int64)
-        geometry_n = _st("ST_GeometryN", (G, dt.int32), G)
         numbered = table.select(
             *kept,
             column,
             **{f"{prefix}part": ibis.range(1, count_parts(table[column]) + 1, 1).unnest()},
         )
         part = numbered[f"{prefix}part"]
-        return numbered.select(
-            *kept,
-            f"{prefix}part",
-            **{f"{prefix}g": geometry_n(numbered[column], part.cast("int32"))},
-        )
+        if backend == "bigquery":
+            # (BigQuery has no `ST_GeometryN()`, so the part is taken from the array of the
+            # parts that `ST_DUMP()` gives)
+            dump = _st("ST_DUMP", (G,), dt.Array(value_type=G))
+            nth = dump(numbered[column])[part - 1]
+        else:
+            nth = _st("ST_GeometryN", (G, dt.int32), G)(numbered[column], part.cast("int32"))
+        return numbered.select(*kept, f"{prefix}part", **{f"{prefix}g": nth})
     dump = _st("ST_Dump", (G,), _dump_type())
     dumped = table.select(*kept, pb_geo_u_=dump(table[column]).unnest())
     u = dumped.pb_geo_u_
@@ -3285,13 +3337,7 @@ def _sql_crossings(native: Any, column: str, backend: str, at: str) -> Any:
     G = dt.geometry
     raw = native[column]
     geometry = _sql_geometry(raw, backend)
-    if backend == "postgres":
-        # (EWKB keeps the SRID, which PostGIS needs to compare geometries)
-        key_of = _st("ST_AsEWKB", (G,), dt.binary)
-        from_key = _st("ST_GeomFromEWKB", (dt.binary,), G)
-    else:
-        key_of = lambda g: _sql_wkb(g, backend)  # noqa: E731
-        from_key = _st("ST_GeomFromWKB", (dt.binary,), G)
+    key_of, from_key = _sql_keys(backend)
     intersects = _st("ST_Intersects", (G, G), dt.boolean)
     intersection = _st("ST_Intersection", (G, G), G)
     difference = _st("ST_Difference", (G, G), G)
@@ -3302,7 +3348,7 @@ def _sql_crossings(native: Any, column: str, backend: str, at: str) -> Any:
     end_point = _st("ST_EndPoint", (G,), G)
     d_within = _st("ST_DWithin", (G, G, dt.float64), dt.boolean)
     is_empty = sql_function(backend, "is_empty", "boolean")
-    no_geometry = ibis.null(G)
+    no_geometry = _sql_no_geometry(backend)
     no_bound = ibis.null("float64")
     one, zero = ibis.literal(1, type="int64"), ibis.literal(0, type="int64")
     no_number = ibis.null("int64")
@@ -3342,11 +3388,11 @@ def _sql_crossings(native: Any, column: str, backend: str, at: str) -> Any:
     a = parts_of(rebuilt, f"{_A}line", [f"{_A}k", f"{_A}n"], _A)
 
     # Every row (with no `group_by()`, which would make DuckDB 1.5 plan both sides on a CTE): in
-    # DuckDB, its parts, joined to the distinct parts on their bounds; in PostGIS, its line,
-    # joined on `ST_DWithin()` of the column itself with a distance of 0, for its GiST index (if
-    # it isn't a geography), and split into its parts after the join
+    # DuckDB, its parts, joined to the distinct parts on their bounds; in PostGIS (and BigQuery),
+    # its line, joined on `ST_DWithin()` of the column itself with a distance of 0, for its GiST
+    # index (if it isn't a geography), and split into its parts after the join
     b_line = ibis.ifelse(lines(geometry), geometry, no_geometry)
-    if backend == "postgres":
+    if backend in _DWITHIN_BACKENDS:
         join = raw if raw.type().geotype != "geography" else geometry
         b = native.select(**{f"{_B}k": key_of(geometry), f"{_B}line": b_line, f"{_B}join": join})
         rows = a.join(b, [d_within(a[f"{_A}g"], b[f"{_B}join"], ibis.literal(0.0))])
@@ -3385,38 +3431,45 @@ def _sql_crossings(native: Any, column: str, backend: str, at: str) -> Any:
         f"{_A}g",
         pb_geo_m_=meeting,
     )
-    stretches = extract(met.pb_geo_m_, ibis.literal(2, "int32"))
-    met = met.mutate(pb_geo_length_=length_of(stretches).fill_null(0.0), pb_geo_s_=stretches)
-    met_points = extract(met.pb_geo_m_, ibis.literal(1, "int32"))
-    if at == "ends":
-        off = difference(
-            difference(met_points, start_point(met[f"{_A}g"])), end_point(met[f"{_A}g"])
-        )
+    if backend == "bigquery":
+        marks = _bigquery_marks(met, at)
+        self_marks = _bigquery_self_meetings(rebuilt, at)
     else:
-        off = difference(met_points, points_of(met[f"{_A}g"]))
-    # (a line's marks: the vertices of its stretches, or else its points; as a multipoint, which
-    # gives no part when it's empty)
-    stretched = met.pb_geo_length_ > 0
-    marks = met.select(
-        f"{_A}k",
-        f"{_A}n",
-        "pb_geo_length_",
-        pb_geo_kind_=ibis.ifelse(stretched, zero, one),
-        pb_geo_marks_=points_of(ibis.ifelse(stretched, met.pb_geo_s_, off)),
-    )
-    marks = parts_of(
-        marks, "pb_geo_marks_", [f"{_A}k", f"{_A}n", "pb_geo_kind_", "pb_geo_length_"], "pb_geo_p_"
-    )
-    marks = marks.select(
-        f"{_A}k",
-        f"{_A}n",
-        "pb_geo_kind_",
-        "pb_geo_length_",
-        pb_geo_x_=marks.pb_geo_p_g.x(),
-        pb_geo_y_=marks.pb_geo_p_g.y(),
-    )
-    # (and where the lines meet themselves, as kinds 2 and 3)
-    self_marks = _sql_self_meetings(native, rebuilt, backend, at)
+        stretches = extract(met.pb_geo_m_, ibis.literal(2, "int32"))
+        met = met.mutate(pb_geo_length_=length_of(stretches).fill_null(0.0), pb_geo_s_=stretches)
+        met_points = extract(met.pb_geo_m_, ibis.literal(1, "int32"))
+        if at == "ends":
+            off = difference(
+                difference(met_points, start_point(met[f"{_A}g"])), end_point(met[f"{_A}g"])
+            )
+        else:
+            off = difference(met_points, points_of(met[f"{_A}g"]))
+        # (a line's marks: the vertices of its stretches, or else its points; as a multipoint,
+        # which gives no part when it's empty)
+        stretched = met.pb_geo_length_ > 0
+        marks = met.select(
+            f"{_A}k",
+            f"{_A}n",
+            "pb_geo_length_",
+            pb_geo_kind_=ibis.ifelse(stretched, zero, one),
+            pb_geo_marks_=points_of(ibis.ifelse(stretched, met.pb_geo_s_, off)),
+        )
+        marks = parts_of(
+            marks,
+            "pb_geo_marks_",
+            [f"{_A}k", f"{_A}n", "pb_geo_kind_", "pb_geo_length_"],
+            "pb_geo_p_",
+        )
+        marks = marks.select(
+            f"{_A}k",
+            f"{_A}n",
+            "pb_geo_kind_",
+            "pb_geo_length_",
+            pb_geo_x_=marks.pb_geo_p_g.x(),
+            pb_geo_y_=marks.pb_geo_p_g.y(),
+        )
+        # (and where the lines meet themselves, as kinds 2 and 3)
+        self_marks = _sql_self_meetings(native, rebuilt, backend, at)
     if self_marks is not None:
         marks = marks.union(self_marks.cast(marks.schema()))
 
@@ -3504,6 +3557,190 @@ def _sql_crossings(native: Any, column: str, backend: str, at: str) -> Any:
     )
 
 
+def _bigquery_vertices(table: Any, line: Any, count: Any, kept: list[str]) -> Any:
+    """
+    A row for each of the first `count` vertices of the lines (or points, with a `count` of 1) of
+    `line` of a table (with the columns `kept`), with its x and y (`pb_geo_x_` and `pb_geo_y_`),
+    in BigQuery, which has no `ST_Points()` or `ST_DumpPoints()`.
+    """
+    import ibis
+    import ibis.expr.datatypes as dt
+
+    G = dt.geometry
+    point_n = _st("ST_POINTN", (G, dt.int64), G)
+    numbered = table.select(*kept, pb_geo_v_g_=line, pb_geo_v_=ibis.range(1, count + 1, 1).unnest())
+    g = numbered.pb_geo_v_g_
+    is_point = _sql_type_name(g, "bigquery") == "point"
+    vertex: Any = ibis.ifelse(is_point, g, point_n(g, numbered.pb_geo_v_))
+    return numbered.select(*kept, pb_geo_x_=vertex.x(), pb_geo_y_=vertex.y())
+
+
+def _bigquery_marks(met: Any, at: str) -> Any:
+    """
+    The marks of the pairs of parts that meet (`met`, of `_sql_crossings()`, with their
+    intersections in `pb_geo_m_`) in BigQuery, which has no `ST_CollectionExtract()`: each pair's
+    length of stretches is `ST_LENGTH()` of its intersection (that of the lines in it), and its
+    marks are the vertices of its stretches, or else its points that aren't the part's vertices
+    (or ends), taken from the pieces of the intersection.
+    """
+    import ibis
+    import ibis.expr.datatypes as dt
+
+    G = dt.geometry
+    length_of = _st("ST_LENGTH", (G,), dt.float64)
+    dump = _st("ST_DUMP", (G,), dt.Array(value_type=G))
+    n_points = _st("ST_NUMPOINTS", (G,), dt.int64)
+    point_n = _st("ST_POINTN", (G, dt.int64), G)
+    start_point = _st("ST_STARTPOINT", (G,), G)
+    end_point = _st("ST_ENDPOINT", (G,), G)
+    union = _st("ST_UNION", (dt.Array(value_type=G),), G)
+    d_within = _st("ST_DWITHIN", (G, G, dt.float64), dt.boolean)
+    snap = ibis.literal(_BIGQUERY_SNAP, type="float64")
+    one, zero = ibis.literal(1, type="int64"), ibis.literal(0, type="int64")
+
+    met = met.mutate(pb_geo_length_=length_of(met.pb_geo_m_).fill_null(0.0))
+    pieces = met.select(
+        f"{_A}k", f"{_A}n", f"{_A}g", "pb_geo_length_", pb_geo_piece_=dump(met.pb_geo_m_).unnest()
+    )
+    piece, part = pieces.pb_geo_piece_, pieces[f"{_A}g"]
+    stretched = pieces.pb_geo_length_ > 0
+    is_line = _sql_type_name(piece, "bigquery") == "linestring"
+    if at == "ends":
+        own = d_within(piece, start_point(part), snap) | d_within(piece, end_point(part), snap)
+    else:
+        vertices = union(ibis.range(1, n_points(part) + 1, 1).map(lambda i: point_n(part, i)))
+        own = d_within(piece, vertices, snap)
+    count = ibis.cases(
+        (stretched & is_line, n_points(piece)),
+        (~stretched & ~is_line & ~own, one),
+        else_=zero,
+    )
+    pieces = pieces.mutate(pb_geo_kind_=ibis.ifelse(stretched, zero, one), pb_geo_count_=count)
+    return _bigquery_vertices(
+        pieces,
+        pieces.pb_geo_piece_,
+        pieces.pb_geo_count_,
+        [f"{_A}k", f"{_A}n", "pb_geo_kind_", "pb_geo_length_"],
+    )
+
+
+def _bigquery_self_meetings(rebuilt: Any, at: str) -> Any:
+    """
+    Where the distinct lines of `rebuilt` (of `_sql_crossings()`) meet themselves, as marks of
+    kinds 2 and 3, in BigQuery, which has no `ST_IsSimple()` (and whose edges are geodesics, which
+    shapely's aren't): the segments of each part (without its repeated vertices) are joined to the
+    later ones that they meet, and checked as `_self_meetings()` checks them, with a consecutive
+    pair (or the first and last of a closed part) kept only where it runs back over itself.
+    """
+    import ibis
+    import ibis.expr.datatypes as dt
+
+    G = dt.geometry
+    n_points = _st("ST_NUMPOINTS", (G,), dt.int64)
+    point_n = _st("ST_POINTN", (G, dt.int64), G)
+    make_line = _st("ST_MAKELINE", (G, G), G)
+    equals = _st("ST_EQUALS", (G, G), dt.boolean)
+    is_closed = _st("ST_ISCLOSED", (G,), dt.boolean)
+    intersects = _st("ST_INTERSECTS", (G, G), dt.boolean)
+    intersection = _st("ST_INTERSECTION", (G, G), G)
+    dump = _st("ST_DUMP", (G,), dt.Array(value_type=G))
+    start_point = _st("ST_STARTPOINT", (G,), G)
+    end_point = _st("ST_ENDPOINT", (G,), G)
+    d_within = _st("ST_DWITHIN", (G, G, dt.float64), dt.boolean)
+    length_of = _st("ST_LENGTH", (G,), dt.float64)
+    snap = ibis.literal(_BIGQUERY_SNAP, type="float64")
+    by = [f"{_A}k", f"{_A}n", "pb_geo_s_part"]
+
+    # The segments of each part, numbered from 0 without those of no length, with the part's
+    # number of them and whether it's closed
+    parts = _sql_part_rows(rebuilt, f"{_A}line", [f"{_A}k", f"{_A}n"], "pb_geo_s_", "bigquery")
+    g = parts.pb_geo_s_g
+    numbered = parts.select(*by, "pb_geo_s_g", pb_geo_i_=ibis.range(1, n_points(g), 1).unnest())
+    g, i = numbered.pb_geo_s_g, numbered.pb_geo_i_
+    start, end = point_n(g, i), point_n(g, i + 1)
+    segments = numbered.filter(~equals(start, end)).select(
+        *by, "pb_geo_i_", pb_geo_closed_=is_closed(g), pb_geo_seg_=make_line(start, end)
+    )
+    segments = segments.mutate(
+        pb_geo_seq_=ibis.row_number().over(ibis.window(group_by=by, order_by="pb_geo_i_")),
+        pb_geo_n_seg_=segments.pb_geo_i_.count().over(ibis.window(group_by=by)),
+    )
+
+    # The pairs of a part's segments that meet, and the pieces of their intersections
+    a = segments.select(
+        *by,
+        "pb_geo_closed_",
+        "pb_geo_n_seg_",
+        pb_geo_a_seq_=segments.pb_geo_seq_,
+        pb_geo_a_seg_=segments.pb_geo_seg_,
+    )
+    other = segments.view()
+    b = other.select(
+        pb_geo_b_key_=other[f"{_A}k"],
+        pb_geo_b_part_=other.pb_geo_s_part,
+        pb_geo_b_seq_=other.pb_geo_seq_,
+        pb_geo_b_seg_=other.pb_geo_seg_,
+    )
+    pairs = a.join(
+        b,
+        [
+            a[f"{_A}k"] == b.pb_geo_b_key_,
+            a.pb_geo_s_part == b.pb_geo_b_part_,
+            a.pb_geo_a_seq_ < b.pb_geo_b_seq_,
+            intersects(a.pb_geo_a_seg_, b.pb_geo_b_seg_),
+        ],
+    )
+    following = pairs.pb_geo_b_seq_ == pairs.pb_geo_a_seq_ + 1
+    first_and_last = (
+        pairs.pb_geo_closed_
+        & (pairs.pb_geo_a_seq_ == 0)
+        & (pairs.pb_geo_b_seq_ == pairs.pb_geo_n_seg_ - 1)
+    )
+    pieces = pairs.select(
+        *by,
+        "pb_geo_a_seg_",
+        "pb_geo_b_seg_",
+        pb_geo_adjacent_=following | first_and_last,
+        pb_geo_piece_=dump(intersection(pairs.pb_geo_a_seg_, pairs.pb_geo_b_seg_)).unnest(),
+    )
+    piece = pieces.pb_geo_piece_
+    is_line = _sql_type_name(piece, "bigquery") == "linestring"
+
+    # The stretches (of any pair), with their part's length of them (where it runs over itself
+    # more than twice, once), and the points (of a pair that isn't consecutive, other than the
+    # vertices of both segments, unless `at="ends"`)
+    stretches = pieces.filter(is_line)
+    lengths = stretches.group_by(by).aggregate(
+        pb_geo_length_=length_of(stretches.pb_geo_piece_.unary_union())
+    )
+    stretches = stretches.join(lengths, by).select(*by, "pb_geo_piece_", "pb_geo_length_")
+    stretch_marks = _bigquery_vertices(
+        stretches,
+        stretches.pb_geo_piece_,
+        n_points(stretches.pb_geo_piece_),
+        [f"{_A}k", f"{_A}n", "pb_geo_length_"],
+    ).mutate(pb_geo_kind_=ibis.literal(2, type="int64"))
+
+    def an_end(segment: Any) -> Any:
+        at_start = d_within(piece, start_point(segment), snap)
+        return at_start | d_within(piece, end_point(segment), snap)
+
+    point = ~is_line & ~pieces.pb_geo_adjacent_
+    if at == "vertices":
+        point &= ~(an_end(pieces.pb_geo_a_seg_) & an_end(pieces.pb_geo_b_seg_))
+    points = pieces.filter(point)
+    point_marks = points.select(
+        f"{_A}k",
+        f"{_A}n",
+        pb_geo_length_=ibis.literal(0.0, type="float64"),
+        pb_geo_x_=points.pb_geo_piece_.x(),
+        pb_geo_y_=points.pb_geo_piece_.y(),
+        pb_geo_kind_=ibis.literal(3, type="int64"),
+    )
+    columns = [f"{_A}k", f"{_A}n", "pb_geo_kind_", "pb_geo_length_", "pb_geo_x_", "pb_geo_y_"]
+    return stretch_marks.select(*columns).union(point_marks.select(*columns))
+
+
 def _sql_self_meetings(native: Any, rebuilt: Any, backend: str, at: str) -> Any:
     """
     Where the distinct lines of `rebuilt` (of `_sql_crossings()`) meet themselves, as marks of
@@ -3547,6 +3784,7 @@ def _sql_self_meetings(native: Any, rebuilt: Any, backend: str, at: str) -> Any:
     return _temporary_table(native, columns)
 
 
+@as_sedona_wkb
 def interrogate_geo_noded(
     tbl: Any, column: str, at: str, format: str | None, na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -3580,7 +3818,7 @@ def interrogate_geo_noded(
 
         backend = ibis.get_backend(nw_tbl.to_native()).name
 
-    if backend in SQL_BACKENDS:
+    if backend in ROW_SQL_BACKENDS:
         results = nw.from_native(_sql_crossings(nw_tbl.to_native(), column, backend, at))
     else:
         results = with_geo_values(
@@ -3640,7 +3878,8 @@ def interrogate_geo_noded(
         "n_empty": counts.get("empty", 0),
         "n_undecodable": counts.get("undecodable", 0),
         "n_not_line": counts.get("not_line", 0),
-        "geographic": is_geographic(crs),
+        # (BigQuery's distances and lengths are in metres)
+        "geographic": is_geographic(crs) and backend != "bigquery",
         "crs": crs_label(crs),
     }
     results = results.drop([UNUSABLE_COLUMN, _STATUS_COLUMN, *added])

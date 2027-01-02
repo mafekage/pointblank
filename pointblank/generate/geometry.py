@@ -1,6 +1,6 @@
 """
 Geometry values for `geo_field()`: points, lines and polygons in longitude and latitude
-(EPSG:4326), with 6 decimals, as WKT or WKB.
+(EPSG:4326), with 6 decimals, or in a projected CRS, with 2, as WKT or WKB.
 
 The geometries are valid by construction. A polygon is star-shaped around its centre: the angles
 of its vertices go once around the centre, with gaps of less than half a turn between them. A line
@@ -13,6 +13,11 @@ A geometry's centre is drawn in the bounds of the row's city (with no `region=`)
 box, or in the polygons of a region (a part of the region drawn by its area, then a point of its
 bounds until one is inside). A line or polygon that isn't inside its region, or that would cross
 the antimeridian or a pole, is drawn again.
+
+In a projected CRS, the shapes are drawn in its coordinates (with 2 decimals), so they're valid
+there. The centre in the row's city or a country is drawn in longitude and latitude and moved to
+the CRS, and a shape is inside a country if its vertices, moved back, are. A bounding box or a
+polygon of `region=` is in the CRS's coordinates, so the shapes are drawn and tested in them.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from __future__ import annotations
 import functools
 import math
 import random
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from pointblank.field import _GEO_PART_SHARE, GEO_MULTI_PARTS
 
@@ -86,36 +91,90 @@ def _region_parts(region: Region) -> tuple[Any, list[Any], list[float]]:
     return geometry, parts, [float(part.area) for part in parts]
 
 
-def _round(value: float) -> float:
+class _Projection:
+    """
+    The moves of points between longitude and latitude and a projected CRS (with pyproj), which
+    give infinity for a point that can't be moved.
+    """
+
+    def __init__(self, crs: Any) -> None:
+        from pointblank._geo_steps import _pyproj_crs, _pyproj_or_none
+
+        pyproj = _pyproj_or_none()
+        target = _pyproj_crs(pyproj, crs)
+        self._forward = pyproj.Transformer.from_crs("EPSG:4326", target, always_xy=True)
+        self._inverse = pyproj.Transformer.from_crs(target, "EPSG:4326", always_xy=True)
+
+    def forward(self, x: float, y: float) -> tuple[float, float]:
+        px, py = self._forward.transform(x, y, errcheck=False)
+        return float(px), float(py)
+
+    def inverse(self, parts: Parts) -> Parts | None:
+        """The parts in longitude and latitude, or `None` if a point can't be moved back."""
+        moved: Parts = []
+        for part in parts:
+            lines = []
+            for line in part:
+                xs, ys = self._inverse.transform(
+                    [x for x, _ in line], [y for _, y in line], errcheck=False
+                )
+                points = [(float(x), float(y)) for x, y in zip(xs, ys)]
+                if not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+                    return None
+                lines.append(points)
+            moved.append(lines)
+        return moved
+
+
+@functools.lru_cache(maxsize=16)
+def _projection_of(crs: str) -> _Projection:
+    return _Projection(crs)
+
+
+def _projection(field: GeoField) -> _Projection | None:
+    """The projection of a field in a projected CRS (`None` for longitude and latitude)."""
+    if field._unit is None:
+        return None
+    _shapely("a projected crs=")
+    crs = field._crs
+    if isinstance(crs, dict):
+        import json
+
+        return _projection_of(json.dumps(crs, sort_keys=True))
+    return _projection_of(crs)
+
+
+def _round(value: float, decimals: int = _DECIMALS) -> float:
     # (adding 0.0 makes a rounded -0.0 a 0.0)
-    return round(value, _DECIMALS) + 0.0
+    return round(value, decimals) + 0.0
 
 
-def _number_text(value: float) -> str:
-    return f"{value:.{_DECIMALS}f}".rstrip("0").rstrip(".")
+def _number_text(value: float, decimals: int = _DECIMALS) -> str:
+    return f"{value:.{decimals}f}".rstrip("0").rstrip(".")
 
 
-def _points_text(points: list[tuple[float, float]]) -> str:
-    return ", ".join(f"{_number_text(x)} {_number_text(y)}" for x, y in points)
+def _points_text(points: list[tuple[float, float]], decimals: int) -> str:
+    return ", ".join(f"{_number_text(x, decimals)} {_number_text(y, decimals)}" for x, y in points)
 
 
-def _wkt(geom_type: str, parts: Parts) -> str:
+def _wkt(geom_type: str, parts: Parts, decimals: int = _DECIMALS) -> str:
     """The WKT of a geometry's parts."""
     if geom_type == "Point":
-        return f"POINT ({_points_text(parts[0][0])})"
+        return f"POINT ({_points_text(parts[0][0], decimals)})"
     if geom_type == "LineString":
-        return f"LINESTRING ({_points_text(parts[0][0])})"
+        return f"LINESTRING ({_points_text(parts[0][0], decimals)})"
     if geom_type == "Polygon":
-        return f"POLYGON (({_points_text(parts[0][0])}))"
+        return f"POLYGON (({_points_text(parts[0][0], decimals)}))"
+    texts = [_points_text(part[0], decimals) for part in parts]
     if geom_type == "MultiPoint":
-        return f"MULTIPOINT ({', '.join(f'({_points_text(part[0])})' for part in parts)})"
+        return f"MULTIPOINT ({', '.join(f'({text})' for text in texts)})"
     if geom_type == "MultiLineString":
-        return f"MULTILINESTRING ({', '.join(f'({_points_text(part[0])})' for part in parts)})"
-    return f"MULTIPOLYGON ({', '.join(f'(({_points_text(part[0])}))' for part in parts)})"
+        return f"MULTILINESTRING ({', '.join(f'({text})' for text in texts)})"
+    return f"MULTIPOLYGON ({', '.join(f'(({text}))' for text in texts)})"
 
 
 def _star_ring(
-    cx: float, cy: float, extent: float, n: int, rng: random.Random
+    cx: float, cy: float, extent: float, n: int, rng: random.Random, decimals: int = _DECIMALS
 ) -> list[tuple[float, float]]:
     """
     The closed ring of a polygon with `n` vertices, star-shaped around `(cx, cy)`: vertex `i` is
@@ -128,12 +187,17 @@ def _star_ring(
     for i in range(n):
         angle = start + 2 * math.pi * (i + rng.uniform(0, 0.5)) / n
         r = radius * rng.uniform(0.5, 1.0)
-        points.append((_round(cx + r * math.cos(angle)), _round(cy + r * math.sin(angle))))
+        points.append(
+            (
+                _round(cx + r * math.cos(angle), decimals),
+                _round(cy + r * math.sin(angle), decimals),
+            )
+        )
     return points + [points[0]]
 
 
 def _walk(
-    cx: float, cy: float, extent: float, n: int, rng: random.Random
+    cx: float, cy: float, extent: float, n: int, rng: random.Random, decimals: int = _DECIMALS
 ) -> list[tuple[float, float]]:
     """
     A line of `n` vertices around `(cx, cy)` that goes steadily along a random direction (over
@@ -147,21 +211,28 @@ def _walk(
         step = i + (rng.uniform(-0.25, 0.25) if 0 < i < n - 1 else 0.0)
         along = extent * (0.8 * step / (n - 1) - 0.4)
         off = extent * rng.uniform(-0.2, 0.2)
-        points.append((_round(cx + along * ux - off * uy), _round(cy + along * uy + off * ux)))
+        points.append(
+            (
+                _round(cx + along * ux - off * uy, decimals),
+                _round(cy + along * uy + off * ux, decimals),
+            )
+        )
     return points
 
 
 def _parts(geom_type: str, cx: float, cy: float, field: GeoField, rng: random.Random) -> Parts:
     """The parts of a geometry of the field around `(cx, cy)`."""
     extent = field.extent
+    decimals = field.decimals
     if geom_type == "Point":
-        return [[[(_round(cx), _round(cy))]]]
+        return [[[(_round(cx, decimals), _round(cy, decimals))]]]
     if geom_type == "MultiPoint":
         parts: Parts = []
         for _ in range(rng.randint(*GEO_MULTI_PARTS)):
             angle = rng.uniform(0, 2 * math.pi)
             r = extent / 2 * math.sqrt(rng.random())
-            parts.append([[(_round(cx + r * math.cos(angle)), _round(cy + r * math.sin(angle)))]])
+            x, y = cx + r * math.cos(angle), cy + r * math.sin(angle)
+            parts.append([[(_round(x, decimals), _round(y, decimals))]])
         return parts
 
     # A line or polygon, or the parts of a multi-geometry along a random direction, each in a
@@ -177,7 +248,7 @@ def _parts(geom_type: str, cx: float, cy: float, field: GeoField, rng: random.Ra
     for i in range(n_parts):
         offset = (i - (n_parts - 1) / 2) * spacing
         px, py = cx + offset * math.cos(angle), cy + offset * math.sin(angle)
-        parts.append([make(px, py, part_extent, rng.randint(low, high), rng)])
+        parts.append([make(px, py, part_extent, rng.randint(low, high), rng, decimals)])
     return parts
 
 
@@ -212,7 +283,7 @@ def _in_box(parts: Parts, box: tuple[float, float, float, float]) -> bool:
 
 
 def _value(geom_type: str, parts: Parts, field: GeoField) -> str | bytes:
-    text = _wkt(geom_type, parts)
+    text = _wkt(geom_type, parts, field.decimals)
     if field.format == "wkb":
         shapely = _shapely('format="wkb"')
         return shapely.to_wkb(shapely.from_wkt(text), byte_order=1)
@@ -230,6 +301,10 @@ def generate_geometry(
     region = field._region
     if field.format == "wkb":
         _shapely('format="wkb"')
+
+    projection = _projection(field)
+    if projection is not None:
+        return _projected_geometry(geom_type, field, projection, rng, locale_gen)
 
     if region is None or region.kind == "bbox":
         if region is None:
@@ -265,6 +340,73 @@ def generate_geometry(
             if inside:
                 return _value(geom_type, parts, field)
 
+    _not_placed(geom_type, field)
+
+
+def _projected_geometry(
+    geom_type: str,
+    field: GeoField,
+    projection: _Projection,
+    rng: random.Random,
+    locale_gen: Any | None,
+) -> str | bytes:
+    """A geometry of a `geo_field()` in a projected CRS (see the module's docstring)."""
+    shapely = _shapely("a projected crs=")
+    region = field._region
+    decimals = field.decimals
+
+    if region is not None and region.kind in ("bbox", "geometry"):
+        # (the region is in the CRS's coordinates)
+        if region.kind == "bbox":
+            assert region.bbox is not None
+            boxes, geometry = [region.bbox], None
+            areas = [1.0]
+        else:
+            geometry, polygons, areas = _region_parts(region)
+            boxes = [polygon.bounds for polygon in polygons]
+        for _ in range(_MAX_TRIES):
+            xmin, ymin, xmax, ymax = boxes[0] if len(boxes) == 1 else rng.choices(boxes, areas)[0]
+            cx, cy = rng.uniform(xmin, xmax), rng.uniform(ymin, ymax)
+            parts = _parts(geom_type, cx, cy, field, rng)
+            if geometry is None:
+                inside = _in_box(parts, (xmin, ymin, xmax, ymax))
+            else:
+                inside = bool(
+                    shapely.contains(geometry, shapely.from_wkt(_wkt(geom_type, parts, decimals)))
+                )
+            if inside:
+                return _value(geom_type, parts, field)
+        _not_placed(geom_type, field)
+
+    # The centre in longitude and latitude, in the row's city or in a country of the region
+    geometry, polygons, areas = (None, [], []) if region is None else _region_parts(region)
+    for _ in range(_MAX_TRIES):
+        if region is None:
+            box = (-180.0, -90.0, 180.0, 90.0)
+            if locale_gen is not None:
+                box = locale_gen.location_bounds()
+        else:
+            polygon = polygons[0] if len(polygons) == 1 else rng.choices(polygons, areas)[0]
+            box = polygon.bounds
+        lon, lat = rng.uniform(box[0], box[2]), rng.uniform(box[1], box[3])
+        if geometry is not None and not shapely.contains_xy(geometry, lon, lat):
+            continue
+        cx, cy = projection.forward(lon, lat)
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            continue
+        parts = _parts(geom_type, cx, cy, field, rng)
+        if geometry is not None and geom_type != "Point":
+            moved = projection.inverse(parts)
+            if moved is None or not shapely.contains(
+                geometry, shapely.from_wkt(_wkt(geom_type, moved, 9))
+            ):
+                continue
+        return _value(geom_type, parts, field)
+    _not_placed(geom_type, field)
+
+
+def _not_placed(geom_type: str, field: GeoField) -> NoReturn:
+    region = field._region
     where = "the bounds of the row's city" if region is None else f"region={region.label}"
     raise ValueError(
         f"geo_field() couldn't place a {geom_type} of size={field.extent} inside {where} in "

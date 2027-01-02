@@ -94,9 +94,7 @@ PostGIS, BigQuery, and PySpark, and their step reports have maps of the failing 
 builds on them.
 
 - Points that must be at sea, such as ships' positions
-- The spatial functions of Sedona and Spark 4 for PySpark, and the checks across rows in BigQuery
-  SQL
-- Geometry in a projected CRS, and GeoPandas output, from `generate_dataset()`
+- The native GeoArrow types in a PyArrow table
 
 ### Full Pipeline Integration Framework
 

@@ -611,7 +611,7 @@ class Schema:
         self,
         n: int = 100,
         seed: int | None = None,
-        output: Literal["polars", "pandas", "dict"] = "polars",
+        output: Literal["polars", "pandas", "geopandas", "dict"] = "polars",
         country: str | list[str] | dict[str, float] = "US",
         shuffle: bool = True,
         weighted: bool = True,
@@ -635,8 +635,10 @@ class Schema:
             (non-deterministic).
         output
             Output format for the generated data. Options are: (1) `"polars"` (default) returns a
-            Polars DataFrame, (2) `"pandas"` returns a Pandas DataFrame, and (3) `"dict"` returns
-            a dictionary of lists.
+            Polars DataFrame, (2) `"pandas"` returns a Pandas DataFrame, (3) `"geopandas"` returns
+            a GeoDataFrame, with each `geo_field()` as a GeoSeries in its CRS (EPSG:4326 by
+            default) and the first of them as the active geometry, and (4) `"dict"` returns a
+            dictionary of lists.
         country
             Country code(s) for realistic data generation when using presets. Accepts a single ISO
             3166-1 alpha-2 or alpha-3 code (e.g., `"US"`, `"DEU"`), a list of codes for uniform
@@ -660,14 +662,17 @@ class Schema:
         DataFrame or dict
             Generated data in the requested format. In a DataFrame, each numeric column has its
             field's dtype (e.g., `int_field(dtype="Int32")` gives an `Int32` column), and a
-            `time_field()` column holds `datetime.time` values.
+            `time_field()` column holds `datetime.time` values. With `output="geopandas"`, it's
+            a GeoDataFrame in which each `geo_field()` column is a GeoSeries in the field's `crs=`
+            (EPSG:4326 when it has none), and the first of them is the active geometry.
 
         Raises
         ------
         ValueError
-            If the schema has no columns, if constraints cannot be satisfied, or if a custom
+            If the schema has no columns, if constraints cannot be satisfied, if a custom
             `generator=` of a numeric field returns a value that doesn't fit the field's dtype
-            (such as `1.5` for an integer field, or `300` for a `"UInt8"` one).
+            (such as `1.5` for an integer field, or `300` for a `"UInt8"` one), or if
+            `output="geopandas"` is given for a schema with no `geo_field()`.
         ImportError
             If required optional dependencies are not installed.
 
@@ -1437,7 +1442,7 @@ def generate_dataset(
     schema: Schema,
     n: int = 100,
     seed: int | None = None,
-    output: Literal["polars", "pandas", "dict"] = "polars",
+    output: Literal["polars", "pandas", "geopandas", "dict"] = "polars",
     country: str | list[str] | dict[str, float] = "US",
     shuffle: bool = True,
     weighted: bool = True,
@@ -1475,8 +1480,10 @@ def generate_dataset(
         their missing values in different rows. Default is `None` (non-deterministic).
     output
         Output format for the generated data. Options are: (1) `"polars"` (the default) returns a
-        Polars DataFrame, (2) `"pandas"` returns a Pandas DataFrame, and (3) `"dict"` returns
-        a dictionary of lists.
+        Polars DataFrame, (2) `"pandas"` returns a Pandas DataFrame, (3) `"geopandas"` returns a
+        GeoDataFrame, with each `geo_field()` as a GeoSeries in its CRS (EPSG:4326 by default)
+        and the first of them as the active geometry, and (4) `"dict"` returns a dictionary of
+        lists.
     country
         Country code(s) for locale-aware generation when using presets. Accepts a single
         ISO 3166-1 alpha-2 or alpha-3 code (e.g., `"US"`, `"DEU"`), a list of codes for
@@ -1500,14 +1507,17 @@ def generate_dataset(
     DataFrame or dict
         Generated data in the requested format. In a DataFrame, each numeric column has its
         field's dtype (e.g., `int_field(dtype="Int32")` gives an `Int32` column), and a
-        `time_field()` column holds `datetime.time` values.
+        `time_field()` column holds `datetime.time` values. With `output="geopandas"`, it's
+        a GeoDataFrame in which each `geo_field()` column is a GeoSeries in the field's `crs=`
+        (EPSG:4326 when it has none), and the first of them is the active geometry.
 
     Raises
     ------
     ValueError
-        If the schema has no columns, if constraints cannot be satisfied, or if a custom
+        If the schema has no columns, if constraints cannot be satisfied, if a custom
         `generator=` of a numeric field returns a value that doesn't fit the field's dtype (such
-        as `1.5` for an integer field, or `300` for a `"UInt8"` one).
+        as `1.5` for an integer field, or `300` for a `"UInt8"` one), or if `output="geopandas"`
+        is given for a schema with no `geo_field()`.
     ImportError
         If required optional dependencies are not installed.
 

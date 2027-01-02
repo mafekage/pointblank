@@ -98,7 +98,7 @@ def generate_dataset(request: pytest.FixtureRequest):
         schema: Schema,
         n: int = 100,
         seed: int | None = None,
-        output: Literal["polars", "pandas", "dict"] = "polars",
+        output: Literal["polars", "pandas", "geopandas", "dict"] = "polars",
         country: str | list[str] | dict[str, float] = "US",
         shuffle: bool = True,
         weighted: bool = True,
