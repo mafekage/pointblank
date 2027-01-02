@@ -373,11 +373,24 @@ class _GeometryProfile(ColumnProfile):
         are WKB (which needs shapely to find out); a string column isn't, even if it holds WKT.
         """
         from pointblank import _geo
+        from pointblank._geo_sedona import (
+            sedona_columns,
+            spark_geo_columns,
+            with_sedona_wkb,
+            with_spark_wkb,
+        )
 
+        # (a column of Sedona's geometry type, or of Spark's own geometry types, of a PySpark
+        # DataFrame, is read as WKB)
+        spark = column in sedona_columns(tbl) or column in spark_geo_columns(tbl)
+        if column in sedona_columns(tbl):
+            tbl = nw.from_native(with_sedona_wkb(tbl.to_native(), column))
+        elif column in spark_geo_columns(tbl):
+            tbl = nw.from_native(with_spark_wkb(tbl.to_native(), column))
         kind = _geo._native_kind(tbl, column)
         if kind in (None, "text"):
             return None
-        known = kind != _geo.WKB or column in _geo.geometry_dtype_names(tbl)
+        known = spark or kind != _geo.WKB or column in _geo.geometry_dtype_names(tbl)
         shapely = _geo._shapely_or_none()
         if shapely is None and not known:
             return None
