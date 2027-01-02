@@ -94,10 +94,62 @@ def _postgis_connection(url):
     return con
 
 
+def _sedona():
+    # A Spark session with Apache Sedona, whose jars are at `POINTBLANK_SEDONA_JARS` (separated by
+    # the path separator, set in CI); the tests that need one are skipped without it
+    jars = os.environ.get("POINTBLANK_SEDONA_JARS")
+    if not jars:
+        pytest.skip("POINTBLANK_SEDONA_JARS isn't set")
+    pytest.importorskip("ibis")
+    pytest.importorskip("sedona.spark")
+    return _sedona_session(jars)
+
+
+@functools.cache
+def _sedona_session(jars):
+    from pyspark.sql import SparkSession
+    from sedona.spark import SedonaContext
+
+    spark = (
+        SparkSession.builder.appName("PointblankSedonaTests")
+        .master("local[2]")
+        .config("spark.driver.extraClassPath", jars)
+        .config("spark.sql.extensions", "org.apache.sedona.sql.SedonaSqlExtensions")
+        .config("spark.ui.enabled", "false")
+        .config("spark.sql.shuffle.partitions", "2")
+        .getOrCreate()
+    )
+    # (a Spark session that another test started has no Sedona, whose jars can't be added to its
+    # JVM: the Sedona tests are run on their own, with `-k sedona`)
+    if "SedonaSqlExtensions" not in spark.conf.get("spark.sql.extensions", ""):
+        pytest.skip("a Spark session without Sedona is running (run these with `-k sedona`)")
+    return SedonaContext.create(spark)
+
+
+def _sedona_table(columns, rows, srid):
+    # A PySpark DataFrame of the rows (each ending with a WKT or `None`), with its last column made
+    # Sedona's `geometry` type (with the SRID `srid`)
+    spark = _sedona()
+    schema = ", ".join(
+        f"{name} {'int' if name == 'id' else 'string'}" for name in [*columns[:-1], "wkt"]
+    )
+    frame = spark.createDataFrame(rows, schema)
+    geometry = "ST_GeomFromWKT(wkt)" if srid is None else f"ST_GeomFromWKT(wkt, {srid})"
+    return frame.selectExpr(*columns[:-1], f"{geometry} AS {columns[-1]}")
+
+
 def _geometry_table(kind, name, wkts, ids=True, srid=None, keys=None):
     # A table of geometries (after an `id` column, with `ids=True`, and a `key` column of text, with
     # `keys=`) in DuckDB or PostGIS, with a `geometry` column (with the SRID `srid`), or a
-    # `geography` column for `postgis-geography`
+    # `geography` column for `postgis-geography`, or a PySpark DataFrame with Sedona's `geometry`
+    # type for `sedona`
+    if kind == "sedona":
+        columns = [*(["id"] if ids else []), *(["key"] if keys is not None else []), "geom"]
+        rows = [
+            (*([i] if ids else []), *([keys[i]] if keys is not None else []), wkt)
+            for i, wkt in enumerate(wkts)
+        ]
+        return _sedona_table(columns, rows, srid)
     cast = "::geography" if kind == "postgis-geography" else ""
 
     def geometry(wkt):
@@ -241,7 +293,7 @@ def _parcels(kind):
     return _geometry_table(kind, "parcels", PARCELS_WKT)
 
 
-@pytest.mark.parametrize("kind", ["wkt", "wkb", "geopandas", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "wkb", "geopandas", "duckdb", "postgis", "sedona"])
 def test_geo_valid_geometries(kind):
     format = "wkt" if kind == "wkt" else None
     validation = pb.Validate(_parcels(kind)).col_vals_geo_valid("geom", format=format).interrogate()
@@ -340,7 +392,7 @@ ORIENTATION_REASONS = {
     "cw": {k: "orientation: exterior ring counterclockwise" for k in (0, 1, 2)},
 }
 
-GEOMETRY_KINDS = ["wkt", "wkb", "geopandas", "pyarrow", "duckdb", "postgis"]
+GEOMETRY_KINDS = ["wkt", "wkb", "geopandas", "pyarrow", "duckdb", "postgis", "sedona"]
 
 
 def _geometries(kind, wkts, crs=None, keys=None):
@@ -402,7 +454,7 @@ def test_geo_valid_antimeridian(kind):
     )
 
 
-@pytest.mark.parametrize("kind", ["geopandas", "postgis"])
+@pytest.mark.parametrize("kind", ["geopandas", "postgis", "sedona"])
 def test_geo_valid_antimeridian_in_a_crs(kind):
     pytest.importorskip("pyproj")
     geographic = _geometries(kind, ANTIMERIDIAN_WKT, crs=4326)
@@ -412,7 +464,7 @@ def test_geo_valid_antimeridian_in_a_crs(kind):
     assert _units(pb.Validate(projected).col_vals_geo_valid("geom").interrogate()) == (8, 0)
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_valid_antimeridian_with_no_crs_out_of_range(kind):
     # (with no CRS, coordinates outside [-180, 180] x [-90, 90] aren't longitudes and latitudes)
     wkts = ["LINESTRING (500000 4000000, 100 4000000)", "LINESTRING (170 0, -170 0)"]
@@ -471,7 +523,7 @@ def _sf_points():
     return [f"POINT ({x} {y})" for x, y in (feet, metres, lonlat)]
 
 
-@pytest.mark.parametrize("kind", ["geopandas", "postgis"])
+@pytest.mark.parametrize("kind", ["geopandas", "postgis", "sedona"])
 def test_geo_valid_crs_area(kind):
     pytest.importorskip("pyproj")
     wkts = _sf_points()
@@ -767,7 +819,7 @@ def test_in_bbox_boundary():
     assert _note(touching, "geo_in_region") == "Every point is inside the region."
 
 
-@pytest.mark.parametrize("kind", ["polars", "pandas", "duckdb", "sqlite", "postgis"])
+@pytest.mark.parametrize("kind", ["polars", "pandas", "duckdb", "sqlite", "postgis", "sedona"])
 def test_in_polygon_boundary(kind):
     tbl = {"lon": [0.0, 0.5, 2.0], "lat": [0.5, 0.5, 0.5]}
     data = _table(kind, tbl)
@@ -824,7 +876,7 @@ def test_all_failing_points_with_a_lost_sign():
     )
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "postgis-geography"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "postgis-geography", "sedona"])
 def test_geometries_with_a_lost_sign(kind):
     # (a line is checked with its signs changed too, and is inside Canada once they are, except in
     # a DuckDB database without `ST_Scale()`, where only a point is)
@@ -1049,7 +1101,7 @@ def _sites(kind):
     return _geometry_table(kind, "sites", SITES_WKT[:-1], ids=False)
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "postgis-geography"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "postgis-geography", "sedona"])
 def test_geometries_in_region(kind):
     format = "wkt" if kind == "wkt" else None
     tbl = _sites(kind)
@@ -1510,6 +1562,7 @@ SHAPE_KINDS = [
     "sqlite",
     "postgis",
     "postgis-geography",
+    "sedona",
 ]
 
 
@@ -1853,6 +1906,87 @@ def test_crs_match_in_postgis():
     assert _note(validation, "geo_crs_match") == "The CRS of `geom` is EPSG:4326."
 
 
+def test_crs_match_in_sedona():
+    validation = (
+        pb.Validate(_geometry_table("sedona", "t", ["POINT (1 2)", None], srid=4326))
+        .col_geo_crs_match("geom", crs="EPSG:4326")
+        .col_geo_crs_match("geom", crs=3857)
+        .interrogate()
+    )
+    assert [_units(validation, i) for i in (1, 2)] == [(1, 0), (0, 1)]
+    assert _note(validation, "geo_crs_match", 1) == (
+        "The CRS of `geom` is EPSG:4326 (from `ST_SRID()`)."
+    )
+
+    # (a step across rows reads the geometries as EWKB, with the column's SRID as its CRS, and
+    # gives its extract with them as WKB)
+    tbl = _geometry_table("sedona", "t", ["POINT (1 2)", "POINT (1 2)"], srid=3857)
+    validation = pb.Validate(tbl).col_vals_geo_not_stacked("geom", within=1).interrogate()
+    assert _units(validation) == (0, 2)
+    extract = validation.get_data_extracts(i=1, frame=True)
+    assert [shapely.from_wkb(g).wkt for g in extract["geom"]] == ["POINT (1 2)"] * 2
+
+
+def test_sedona_keeps_the_session_time_zone():
+    spark = _sedona()
+    spark.conf.set("spark.sql.session.timeZone", "America/Toronto")
+    try:
+        tbl = _geometry_table("sedona", "t", ["POINT (1 2)"])
+        validation = pb.Validate(tbl).col_vals_geo_valid("geom").interrogate()
+        assert _units(validation) == (1, 0)
+        assert spark.conf.get("spark.sql.session.timeZone") == "America/Toronto"
+    finally:
+        spark.conf.unset("spark.sql.session.timeZone")
+
+
+def test_spark_geometry_type_in_a_sedona_session():
+    # (Sedona's `ST_AsBinary()` takes the place of Spark's, and only takes Sedona's geometries, so
+    # a column of Spark's own `GEOMETRY` type is read as WKB in Python)
+    spark = _sedona()
+    types = pytest.importorskip("pyspark.sql.types")
+    if not hasattr(types, "GeometryType"):
+        pytest.skip("Spark's own geometry types need PySpark 4.1")
+    spark.conf.set("spark.sql.geospatial.enabled", "true")
+    wkts = ["POINT (1 2)", "POINT (1 2)", "POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))", None]
+    rows = [
+        (i, None if wkt is None else types.Geometry(shapely.to_wkb(shapely.from_wkt(wkt)), 3857))
+        for i, wkt in enumerate(wkts)
+    ]
+    schema = types.StructType(
+        [
+            types.StructField("id", types.IntegerType()),
+            types.StructField("geom", types.GeometryType(3857)),
+        ]
+    )
+    validation = (
+        pb.Validate(spark.createDataFrame(rows, schema))
+        .col_vals_geo_valid("geom", na_pass=True)
+        .col_geo_crs_match("geom", crs=3857)
+        .col_vals_geo_not_stacked("geom", within=1, na_pass=True)
+        .interrogate()
+    )
+    assert [_units(validation, i) for i in (1, 2, 3)] == [(3, 1), (1, 0), (2, 2)]
+
+
+def test_sedona_tables_in_maps_and_regions():
+    # (the first rows of the table of a step's map, and the polygons of a region's table, are
+    # collected with Sedona's geometries as WKB)
+    from pointblank._geo_map import step_map
+
+    wkts = ["POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"]
+    tbl = _geometry_table("sedona", "t", wkts, srid=4326)
+    validation = pb.Validate(tbl).col_vals_geo_valid("geom").interrogate()
+    extract = validation.get_data_extracts(i=1, frame=True)
+    # (the valid polygon is drawn in grey, around the failing one)
+    assert 'fill="#9A9A9A"' in step_map(tbl, "geom", extract, shown=10)
+
+    square = ["POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0))"]
+    region = _geometry_table("sedona", "r", square, ids=False, srid=4326)
+    points = _geometry_table("sedona", "p", ["POINT (1 1)", "POINT (9 9)"], srid=4326)
+    validation = pb.Validate(points).col_vals_geo_in_region("geom", region=region).interrogate()
+    assert _units(validation) == (1, 1)
+
+
 def test_crs_of_ibis_types():
     ibis = pytest.importorskip("ibis")
     import ibis.expr.datatypes as dt
@@ -2091,7 +2225,7 @@ def test_geodesic_measures(kind, name):
     assert info["geodesic"] and not info["geographic"]
 
 
-@pytest.mark.parametrize("kind", ["duckdb", "postgis", "postgis-geography"])
+@pytest.mark.parametrize("kind", ["duckdb", "postgis", "postgis-geography", "sedona"])
 @pytest.mark.parametrize("name", list(GEODESIC))
 def test_geodesic_measures_of_parts_in_the_database(kind, name):
     # Holes, multi-part geometries and nested collections, measured as they are in memory (DuckDB
@@ -2139,7 +2273,7 @@ def test_geodesic_measures_in_steps(kind):
     )
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geodesic_measures_out_of_range(kind):
     pytest.importorskip("pyproj")
     wkts = ["LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 0 95)", "POINT (200 0)"]
@@ -3011,7 +3145,7 @@ def test_pandas_column_with_no_values(format, n):
     assert not any(info.eval_error for info in validation.validation_info)
 
 
-@pytest.mark.parametrize("kind", ["postgis", "postgis-4326", "postgis-geography"])
+@pytest.mark.parametrize("kind", ["postgis", "postgis-4326", "postgis-geography", "sedona"])
 def test_postgis_geometries_in_extracts_and_reports(kind):
     import narwhals as nw
 
@@ -3594,7 +3728,7 @@ def test_column_summary_badges_of_database_tables():
     assert "DuckDB" in html and "UNSUPPORTED TYPE" not in html
 
 
-@pytest.mark.parametrize("kind", ["duckdb", "postgis", "postgis-geography"])
+@pytest.mark.parametrize("kind", ["duckdb", "postgis", "postgis-geography", "sedona"])
 def test_column_summary_of_a_geometry_column_of_a_database_table(kind):
     pytest.importorskip("geopandas")
     tbl = _geometry_table(kind, f"parcels_{uuid.uuid4().hex[:8]}", PARCELS_WKT)
@@ -5347,7 +5481,7 @@ def test_geo_coverage(kind):
     )
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_coverage_of_a_gap(kind):
     tbl = _shapes(kind, wkts=NARROW_WKT)
     format = _format(kind)
@@ -5510,7 +5644,7 @@ def test_geo_coverage_in_a_crs():
     )
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_coverage_of_large_coordinates(kind):
     # (two squares of about 100 by 100 in a projected CRS, which overlap by 0.01)
     wkts = [
@@ -5891,7 +6025,7 @@ UNMATCHED_CASES = {
 
 
 @pytest.mark.parametrize("case", UNMATCHED_CASES)
-@pytest.mark.parametrize("kind", ["wkt", "geopandas", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "geopandas", "duckdb", "postgis", "sedona"])
 def test_geo_coverage_with_any_vertices_of_the_probe_cases(case, kind):
     wkts, reasons = UNMATCHED_CASES[case]
     validation = _unmatched(_shapes(kind, wkts=wkts), 0.05, format=_format(kind))
@@ -6309,7 +6443,7 @@ JUNCTION_WKT = [
 ]
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_not_dangling_of_ends_and_parts(kind):
     format = _format(kind)
     validation = (
@@ -6345,7 +6479,7 @@ def test_geo_not_dangling_undecodable_values():
     assert _failing_reasons(validation)[2] == "undecodable"
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_not_dangling_of_copies(kind):
     # (a line of more than one row meets its copies, so the copies pass, and a line 0.5 from them
     # dangles)
@@ -6729,7 +6863,7 @@ STAR_WKT = [
 ]
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_noded_of_points_and_parts(kind):
     format = _format(kind)
     validation = (
@@ -6924,7 +7058,7 @@ def test_geo_noded_undecodable_values():
     }
 
 
-@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis"])
+@pytest.mark.parametrize("kind", ["wkt", "duckdb", "postgis", "sedona"])
 def test_geo_noded_of_copies(kind):
     # (a line of more than one row shares all of its length with its copies, and a line that
     # meets them at their ends doesn't)
