@@ -55,12 +55,14 @@ WKT = "wkt"
 GEOARROW = "geoarrow"
 SQL = "sql"
 
-# The backends whose spatial types are checked in the database
-SQL_BACKENDS = ("duckdb", "postgres")
+# The backends whose spatial types are checked in the database (for PySpark, Sedona's geometry
+# type, which the checks across rows read as EWKB instead; see `pointblank._geo_sedona`)
+SQL_BACKENDS = ("duckdb", "postgres", "pyspark")
 
-# The backends whose spatial types are checked in the database by the checks of each row: those
-# of `SQL_BACKENDS`, and BigQuery, whose `GEOGRAPHY` is read as WKB (and computed with shapely)
-# for the checks across rows (see `with_geo_values()`)
+# The backends whose spatial types are checked in the database: those of `SQL_BACKENDS`, and
+# BigQuery, whose `GEOGRAPHY` is checked across rows in BigQuery too, in metres (see
+# `pointblank._geo_pairs`), but for `col_vals_geo_coverage()` and `col_vals_geo_not_stacked()`
+# without `within=`, which read it as WKB (and compute with shapely; see `with_geo_values()`)
 ROW_SQL_BACKENDS = (*SQL_BACKENDS, "bigquery")
 
 # The `ST_` functions that Ibis has no operation for, by name (the same on every backend in
@@ -842,6 +844,9 @@ def column_crs(tbl: Any, column: str) -> Any:
     - a table that Pointblank read from a GeoParquet file: the file's `geo` metadata
     - Ibis: the SRID of the column's type (EPSG:4326 for a geography type without one, which is
       what PostGIS and BigQuery take a geography's coordinates to be in)
+    - a PySpark DataFrame with a column of Sedona's geometry type made WKB for a check: the SRID
+      of its geometries (see `pointblank._geo_sedona.with_sedona_wkb()`), and with one of Spark's
+      own `GEOMETRY` and `GEOGRAPHY` types: the SRID of its type (see `with_spark_wkb()` there)
     """
     native = nw.to_native(tbl) if isinstance(tbl, (nw.DataFrame, nw.LazyFrame)) else tbl
 
@@ -873,7 +878,7 @@ def column_crs(tbl: Any, column: str) -> Any:
             srid = 4326
         return f"EPSG:{srid}" if srid else None
 
-    return None
+    return _remembered_crs(native).get(column)
 
 
 def crs_label(crs: Any) -> str | None:
@@ -975,6 +980,17 @@ def geometry_dtype_names(tbl: Any) -> dict[str, str]:
             ext_name, _ = _arrow_extension(field)
             if (ext_name or "").startswith("geoarrow.") or field.name in geoparquet:
                 names[field.name] = _with_crs("geometry", column_crs(native, field.name))
+
+    else:
+        from pointblank._geo_sedona import sedona_columns, spark_geo_columns
+
+        # (the geometries of a column of Sedona's geometry type each have their own SRID, as
+        # those of PostGIS's plain `geometry` type do; Spark's own types have one, unless it's
+        # `ANY`, or none if it's 0)
+        names.update(dict.fromkeys(sedona_columns(native), "geometry"))
+        for name, dtype in spark_geo_columns(native).items():
+            geotype = "geography" if type(dtype).__name__ == "GeographyType" else "geometry"
+            names[name] = f"{geotype}[EPSG:{dtype.srid}]" if dtype.srid > 0 else geotype
 
     return names
 
