@@ -1158,3 +1158,38 @@ def test_a_value_with_a_line_break_fails_on_every_backend(request, backend, spec
 
     assert validation.n_passed(i=1, scalar=True) == 1
     assert validation.n_failed(i=1, scalar=True) == 4
+
+
+CHECKSUM_SPECS = {
+    "isbn": ["978-0-306-40615-7", "0-306-40615-2", "978-0-306-40615-8"],
+    "vin": ["1HGCM82633A004352", "1HGCM82633A004353"],
+    "credit_card": ["4111111111111111", "4111111111111112"],
+    "iban[DE]": ["DE89370400440532013000", "DE89370400440532013001"],
+    "postal_code[US]": ["12345", "12345-6789", "1234"],
+}
+
+
+@pytest.mark.parametrize("na_pass", [False, True])
+@pytest.mark.parametrize("spec", list(CHECKSUM_SPECS))
+def test_checksum_specs_on_pyspark(request, spec, na_pass):
+    """
+    The specs checked in Python (with checksums, or by country) check the distinct values of a
+    PySpark DataFrame, and join the results back to it, as a Polars table is checked row by row.
+    """
+    values = [*CHECKSUM_SPECS[spec], None, CHECKSUM_SPECS[spec][0]]
+    spark = request.getfixturevalue("spark")
+    tbl = spark.createDataFrame([(value,) for value in values], "value string")
+
+    def check(data):
+        return (
+            Validate(data=data)
+            .col_vals_within_spec(columns="value", spec=spec, na_pass=na_pass)
+            .interrogate()
+        )
+
+    validation = check(tbl)
+    expected = check(pl.DataFrame({"value": values}))
+    assert not validation.validation_info[0].eval_error
+    assert validation.n_passed(i=1, scalar=True) == expected.n_passed(i=1, scalar=True)
+    assert validation.n_failed(i=1, scalar=True) == expected.n_failed(i=1, scalar=True)
+    assert validation.n(i=1, scalar=True) == len(values)
