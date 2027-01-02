@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +37,7 @@ from pointblank._geo import (
     GEO_INSTALL_HINT,
     SQL,
     SQL_BACKENDS,
+    WKB,
     ROW_SQL_BACKENDS,
     Geometries,
     _is_missing,
@@ -49,6 +51,7 @@ from pointblank._geo import (
     sql_function,
     with_geo_values,
 )
+from pointblank._geo_sedona import as_sedona_wkb, in_sedona
 from pointblank._interrogation import (
     REASON_COLUMN,
     StepEvaluationError,
@@ -478,14 +481,19 @@ def invalid_reason(reason: str | None) -> str:
 def _sql_parts(geometry: Any, backend: str, dimension: int) -> Any:
     """
     The lines (`dimension` 1) or polygons (2) that a geometry is made of, in order: an array of
-    them in DuckDB, and a multi-part geometry of them in PostGIS (whose `ST_CollectionExtract()`
-    gives all those of a collection, where DuckDB's gives a single geometry as it is).
+    them in DuckDB and Sedona, and a multi-part geometry of them in PostGIS (whose
+    `ST_CollectionExtract()` gives all those of a collection, where DuckDB's gives a single
+    geometry as it is).
     """
     import ibis.expr.datatypes as dt
 
-    if backend == "postgres":
+    if backend in ("postgres", "pyspark"):
         extract = _st("ST_CollectionExtract", (dt.geometry, dt.int32), dt.geometry)
-        return extract(geometry, dimension + 1)
+        if backend == "postgres":
+            return extract(geometry, dimension + 1)
+        # (Sedona's `ST_Dump()` gives a collection in a collection as it is, so the parts are
+        # those of the multi-part geometry of `ST_CollectionExtract()`, as in PostGIS)
+        return _sql_dump(extract(geometry, dimension + 1), backend)
     dump = _st(
         "ST_Dump",
         (dt.geometry,),
@@ -497,6 +505,18 @@ def _sql_parts(geometry: Any, backend: str, dimension: int) -> Any:
         .filter(lambda part: dimension_of(part.geom) == dimension)
         .map(lambda part: part.geom)
     )
+
+
+def _sql_dump(geometry: Any, backend: str) -> Any:
+    """
+    The single parts of a geometry, as an array, from `ST_Dump()` (whose parts in DuckDB are
+    each with its path, and in Sedona aren't).
+    """
+    import ibis.expr.datatypes as dt
+
+    if backend == "pyspark":
+        return _st("ST_Dump", (dt.geometry,), dt.Array(value_type=dt.geometry))(geometry)
+    return _st("ST_Dump", (dt.geometry,), _dump_type())(geometry).map(lambda dumped: dumped.geom)
 
 
 def _dump_type() -> Any:
@@ -556,7 +576,6 @@ def _sql_orientation_reason(geometry: Any, backend: str, orientation: str) -> An
         # (the holes are the rings of the boundary after the first, since the spatial extension
         # of DuckDB 1.2 has no `ST_InteriorRingN()`)
         boundary = _st("ST_Boundary", (G,), G)
-        dump = _st("ST_Dump", (G,), _dump_type())
         nth_point = _st("ST_PointN", (G, dt.int32), G)
         x_of = _st("ST_X", (G,), dt.float64)
         y_of = _st("ST_Y", (G,), dt.float64)
@@ -586,8 +605,8 @@ def _sql_orientation_reason(geometry: Any, backend: str, orientation: str) -> An
         # (a hole wound the wrong way)
         wrong = (
             polygons.map(
-                lambda polygon: dump(boundary(polygon))[1:]
-                .map(lambda hole_part: ccw(hole_part.geom) == want)
+                lambda polygon: _sql_dump(boundary(polygon), backend)[1:]
+                .map(lambda hole: ccw(hole) == want)
                 .anys()
                 .fill_null(ibis.literal(False))
             )
@@ -609,13 +628,25 @@ def _sql_coordinate(x: Any, backend: str, digits: int = 6) -> Any:
     import ibis
     import ibis.expr.datatypes as dt
 
-    if backend == "postgres":
+    if backend in ("postgres", "pyspark"):
         # (rounded to `digits` significant digits, as a float8, which Postgres writes in its
         # shortest form; 0 is rounded to many digits, which leaves it 0)
-        log10 = _st("log", (dt.float64,), dt.float64)
-        round_to = _st("round", (dt.decimal, dt.int32), dt.decimal)
+        log10 = _st("log10" if backend == "pyspark" else "log", (dt.float64,), dt.float64)
         places = (digits - 1 - log10(ibis.greatest(x.abs(), 1e-300)).floor()).cast("int32")
+        if backend == "pyspark":
+            # (Spark rounds only to a constant number of places, and writes a double in
+            # scientific notation from 10 ** 7, so the rounded number is written as a decimal,
+            # without the zeros at its end)
+            scale = _st("power", (dt.float64, dt.float64), dt.float64)(10.0, places)
+            rounded = (x * scale).round() / scale
+            text = rounded.cast(dt.Decimal(38, 18)).cast("string").re_replace(r"[.]?0+$", "")
+            # (Spark writes a decimal 0 as `0E-18`)
+            return ibis.ifelse(rounded == 0, ibis.literal("0"), text)
+        round_to = _st("round", (dt.decimal, dt.int32), dt.decimal)
         return round_to(x.cast("decimal"), places).cast("float64").cast("string")
+    if backend == "bigquery":
+        # (BigQuery's `FORMAT()` takes the `%g` of C, which Python's `g` is)
+        return _st("FORMAT", (dt.string, dt.float64), dt.string)(f"%.{digits}g", x)
     return _st("format", (dt.string, dt.float64), dt.string)(f"{{:.{digits}g}}", x)
 
 
@@ -693,9 +724,7 @@ def _sql_antimeridian_reason(geometry: Any, backend: str) -> Any:
         # (the boundary of the polygons is all their rings, as a multi-part line)
         rings = boundary(polygons)
     else:
-        dump = _st("ST_Dump", (G,), _dump_type())
-        rings = polygons.map(lambda polygon: dump(boundary(polygon)).map(lambda r: r.geom))
-        rings = rings.flatten()
+        rings = polygons.map(lambda polygon: _sql_dump(boundary(polygon), backend)).flatten()
     return ibis.coalesce(first(lines), first(rings))
 
 
@@ -713,6 +742,27 @@ def _sql_valid_reason(expr: Any, backend: str, checks: ValidChecks) -> Any:
         reason = _st("ST_IsValidReason", (dt.geometry,), dt.string)(expr)
         reason = reason.lower().re_replace(r"\s*\[(\S+)\s+(\S+)\]\s*$", r" at (\1, \2)")
         invalid = ibis.literal("invalid: ") + reason
+    elif backend == "pyspark":
+        # (as `invalid_reason()` gives it, e.g., `self-intersection at (0.5, 0.5)` for Sedona's
+        # `Self-intersection at or near point (0.5, 0.5, NaN)`, with the point of the detail)
+        detail_type = dt.Struct.from_tuples(
+            [("valid", dt.boolean), ("reason", dt.string), ("location", dt.geometry)]
+        )
+        detail = _st("ST_IsValidDetail", (dt.geometry,), detail_type)(expr)
+        kind = detail.reason.re_replace(r"\s*at or near point.*$", "").lower()
+        location = detail.location
+        at = ibis.cases(
+            (
+                location.notnull(),
+                ibis.literal(" at (")
+                + _sql_coordinate(location.x(), backend)
+                + ", "
+                + _sql_coordinate(location.y(), backend)
+                + ")",
+            ),
+            else_=ibis.literal(""),
+        )
+        invalid = ibis.literal("invalid: ") + kind + at
     else:
         # (DuckDB has no `ST_IsValidReason()`)
         invalid = ibis.literal("invalid")
@@ -820,6 +870,7 @@ def _crs_area_box(crs: Any, step: str) -> tuple[float, float, float, float] | No
     return west, south, east, north
 
 
+@in_sedona
 def interrogate_geo_valid(
     tbl: Any, column: str | GeoPoint, config: dict[str, Any], na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -1204,6 +1255,30 @@ def _sql_geometry(expr: Any, backend: str) -> Any:
     return expr
 
 
+def _sql_no_geometry(backend: str) -> Any:
+    """A null geometry, in the database (in BigQuery, a `GEOGRAPHY`, its only spatial type)."""
+    import ibis
+    import ibis.expr.datatypes as dt
+
+    if backend == "bigquery":
+        return ibis.null(dt.GeoSpatial(geotype="geography", srid=4326))
+    return ibis.null(dt.geometry)
+
+
+def _sql_point_on_surface(geometry: Any, backend: str) -> Any:
+    """
+    A point on a geometry, in the database: `ST_PointOnSurface()`, or, in BigQuery, which has none,
+    the point of the geometry closest to its centroid.
+    """
+    import ibis.expr.datatypes as dt
+
+    G = dt.geometry
+    if backend == "bigquery":
+        centroid = _st("ST_CENTROID", (G,), G)(geometry)
+        return _st("ST_CLOSESTPOINT", (G, G), G)(geometry, centroid)
+    return _st("ST_PointOnSurface", (G,), G)(geometry)
+
+
 def _duckdb_spatial(native: Any) -> bool:
     """Whether the DuckDB database of an Ibis table has (or can load) the `spatial` extension."""
     import ibis
@@ -1354,9 +1429,10 @@ def _sql_in_region(
             )
     else:
         geometry = _sql_geometry(native[column], backend)
-        if backend == "postgres":
+        if backend in ("postgres", "pyspark"):
             # (PostGIS compares only geometries of the same SRID, and the region's pieces have
-            # none; the SRID can differ by row in a column of the plain `geometry` type)
+            # none; the SRID can differ by row in a column of the plain `geometry` type, as it
+            # can in one of Sedona's)
             geometry = _st("ST_SetSRID", (dt.geometry, dt.int32), dt.geometry)(
                 geometry, ibis.literal(0, type="int32")
             )
@@ -1390,7 +1466,9 @@ def _sql_in_region(
                 (geometry, keys(*bounds, step)),
                 (flipped, keys(ymin, xmin, ymax, xmax, step)),
             ]
-        if not bigquery and (backend == "postgres" or _duckdb_has_scale(native)):
+        if backend in ("postgres", "pyspark") or (
+            backend == "duckdb" and _duckdb_has_scale(native)
+        ):
             scale = _st("ST_Scale", (dt.geometry, dt.float64, dt.float64), dt.geometry)
             for fx, fy in _SIGN_FACTORS:
                 # (the bounds of the geometry with the signs changed)
@@ -1459,15 +1537,7 @@ def _sql_in_region(
     added = {STATUS_COLUMN: status}
     if by_row and region.of_countries and not isinstance(column, GeoPoint):
         # (the location of each geometry outside its region, for the note)
-        if bigquery:
-            # (BigQuery has no `ST_PointOnSurface()`: the point of the geometry closest to its
-            # centroid)
-            centroid = _st("ST_CENTROID", (dt.geometry,), dt.geometry)(joined.pb_geo_g0_)
-            on_surface = _st("ST_CLOSESTPOINT", (dt.geometry, dt.geometry), dt.geometry)(
-                joined.pb_geo_g0_, centroid
-            )
-        else:
-            on_surface = _st("ST_PointOnSurface", (dt.geometry,), dt.geometry)(joined.pb_geo_g0_)
+        on_surface = _sql_point_on_surface(joined.pb_geo_g0_, backend)
         outside = status == "out"
         no_value = ibis.literal(None, type="float64")
         for name, coordinate in zip(LOCATION_COLUMNS, ("ST_X", "ST_Y")):
@@ -1679,6 +1749,7 @@ def _check_region_crs(region: Any, crs: Any, subject: str, step: str) -> None:
     )
 
 
+@in_sedona
 def interrogate_geo_in_region(
     tbl: Any, column: str | GeoPoint, region: Any, config: dict[str, Any], na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -2009,8 +2080,15 @@ def _sql_geometry_dims(expr: Any, backend: str) -> tuple[Any, Any]:
         no_z = ibis.literal(None, type="string")
         return ibis.cases((~is_empty, ibis.literal("xy")), else_=no_z), no_z
     # (DuckDB's `ST_ZMFlag()` and PostGIS's `ST_Zmflag()` give 0 for XY, 1 for XYM, 2 for XYZ,
-    # and 3 for XYZM)
-    flag = _st("ST_ZMFlag", (dt.geometry,), dt.int32)(geometry)
+    # and 3 for XYZM; Sedona's fails on an empty geometry, so it's taken from whether there's a
+    # Z and an M)
+    if backend == "pyspark":
+        has_z, has_m = (
+            _st(name, (dt.geometry,), dt.boolean)(geometry) for name in ("ST_HasZ", "ST_HasM")
+        )
+        flag = has_z.cast("int32") * 2 + has_m.cast("int32")
+    else:
+        flag = _st("ST_ZMFlag", (dt.geometry,), dt.int32)(geometry)
     dims = ibis.cases(
         *((~is_empty & (flag == code), ibis.literal(name)) for code, name in _ZM_FLAGS.items())
     )
@@ -2034,13 +2112,14 @@ def _sql_type_name(geometry: Any, backend: str) -> Any:
     # a cast is dropped; it can only be compared to the enum's own names. PostGIS and BigQuery
     # give `ST_Polygon`. Other types, like PostGIS's curves, are `unknown`)
     found = geometry.geometry_type()
-    prefixed = backend in ("postgres", "bigquery")
+    prefixed = backend in ("postgres", "bigquery", "pyspark")
     cases = [
         (found == (f"ST_{name}" if prefixed else name.upper()), name.lower()) for name in GEO_TYPES
     ]
     return ibis.cases(*cases, (found.notnull(), ibis.literal("unknown")))
 
 
+@in_sedona
 def interrogate_geo_type(
     tbl: Any,
     column: str,
@@ -2246,9 +2325,7 @@ def _sql_points(geometry: Any, backend: str) -> Any:
     points = _st("ST_Points", (dt.geometry,), dt.geometry)(geometry)
     if backend == "postgres":
         return points
-    return _st("ST_Dump", (dt.geometry,), _dump_type())(points).map(
-        lambda point_part: point_part.geom
-    )
+    return _sql_dump(points, backend)
 
 
 # A number of the WKT of a geometry (as BigQuery's `ST_ASTEXT()` writes it)
@@ -2295,6 +2372,7 @@ def _sql_geometry_decimals(expr: Any, backend: str, min_decimals: int) -> dict[s
     }
 
 
+@in_sedona
 def interrogate_geo_precision(
     tbl: Any, column: str | GeoPoint, min_decimals: int, format: str | None, na_pass: bool
 ) -> tuple[Any, dict[str, Any]]:
@@ -2694,6 +2772,7 @@ def within_text(within: float) -> str:
     return str(int(within)) if float(within).is_integer() else f"{within:g}"
 
 
+@as_sedona_wkb
 def interrogate_geo_not_stacked(
     tbl: Any,
     column: str | GeoPoint,
@@ -3043,6 +3122,7 @@ def _counts(nw_tbl: Any, conditions: dict[str, nw.Expr]) -> dict[str, int]:
     return {name: int(counted.item(0, name) or 0) for name in conditions}
 
 
+@as_sedona_wkb
 def interrogate_geo_speed(
     tbl: Any,
     column: str | GeoPoint,
@@ -3365,6 +3445,7 @@ def isolated_reason(count: nw.Expr, max_distance: float, min_rows: int) -> nw.Ex
     return nw.concat_str([nw.lit("isolated: "), others.cast(nw.String()), rows, nw.lit(end)])
 
 
+@as_sedona_wkb
 def interrogate_geo_not_isolated(
     tbl: Any,
     column: str | GeoPoint,
@@ -3423,7 +3504,8 @@ def interrogate_geo_not_isolated(
 
     # (the note says "point" when every geometry is one)
     points = point or not _count(results, nw.col(UNUSABLE_COLUMN) == "not_point")
-    if not points:
+    # (a BigQuery `GEOGRAPHY` is checked in BigQuery, in metres, even if it's all points)
+    if not points or (not point and is_bigquery_geography(nw_tbl, column)):
         from pointblank._geo_pairs import isolated_counts
 
         assert isinstance(column, str)
@@ -3576,7 +3658,7 @@ def _database_crs(native: Any, column: str, backend: str) -> tuple[list[Any], st
     """
     import ibis.expr.datatypes as dt
 
-    if backend == "postgres":
+    if backend in ("postgres", "pyspark"):
         name, output = "ST_SRID", dt.int32
     else:
         name, output = "ST_CRS", dt.string
@@ -3593,7 +3675,7 @@ def _database_crs(native: Any, column: str, backend: str) -> tuple[list[Any], st
         )
     except Exception:
         return [], name
-    if backend == "postgres":
+    if backend in ("postgres", "pyspark"):
         # (an SRID of 0 is no SRID)
         return sorted(f"EPSG:{srid}" for srid in found if srid), name
     return sorted(found), name
@@ -3620,6 +3702,7 @@ def _column_or_database_crs(nw_tbl: Any, column: str) -> Any:
     return found[0] if len(found) == 1 else None
 
 
+@in_sedona
 def interrogate_geo_crs(tbl: Any, column: str, crs: Any, exact: bool) -> dict[str, Any]:
     """
     Check that the CRS of a geometry column is `crs`: with `exact=False`, a CRS with the same
@@ -3666,6 +3749,21 @@ def interrogate_geo_crs(tbl: Any, column: str, crs: Any, exact: bool) -> dict[st
                 return info
             if found:
                 actual, info["source"] = found[0], function
+            elif missing == "pyspark":
+                # (Sedona's geometries have no SRID, as PostGIS's can have none, which the note
+                # says in the same words)
+                missing = "postgres"
+    elif actual is None and kind == WKB:
+        from pointblank._geo_sedona import spark_crss
+
+        # (a column of Spark's own `GEOMETRY` or `GEOGRAPHY` type, made WKB for the step, whose
+        # geometries have no SRID, or don't all have the same one)
+        found = spark_crss(nw_tbl.to_native(), column)
+        if found is not None:
+            if len(found) > 1:
+                info["mixed"] = found
+                return info
+            missing = "postgres"
     if actual is None:
         info["missing"] = missing
         return info
@@ -3849,8 +3947,9 @@ def _measures(geometries: Geometries, measure: str, geod: Any = None) -> tuple[A
 def _sql_geodesic(expr: Any, backend: str, measure: str) -> Any:
     """
     The geodesic area or length of a geometry, in the database: DuckDB's `_Spheroid` functions
-    (on WGS 84) take latitude first, and PostGIS measures a `geography` on its ellipsoid. The
-    length is that of the lines and the perimeter of the polygons, as for the planar length.
+    (on WGS 84) take latitude first, Sedona's take longitude first, and PostGIS measures a
+    `geography` on its ellipsoid. The length is that of the lines and the perimeter of the
+    polygons, as for the planar length.
     """
     import ibis
     import ibis.expr.datatypes as dt
@@ -3874,6 +3973,15 @@ def _sql_geodesic(expr: Any, backend: str, measure: str) -> Any:
         return _st("ST_Length", (dt.geography,), dt.float64)(lines) + _st(
             "ST_Perimeter", (dt.geography,), dt.float64
         )(polygons)
+
+    if backend == "pyspark":
+        if measure == "area":
+            return _st("ST_AreaSpheroid", (dt.geometry,), dt.float64)(expr)
+        # (Sedona's `ST_LengthSpheroid()` gives 0 for a polygon, whose length is its perimeter)
+        perimeter = _st("ST_Perimeter", (dt.geometry, dt.boolean), dt.float64)
+        return _st("ST_LengthSpheroid", (dt.geometry,), dt.float64)(expr) + perimeter(
+            expr, ibis.literal(True)
+        )
 
     # (DuckDB 1.2 gives 0 for a multi-part geometry, so the parts, from `ST_Dump`, are measured
     # one by one)
@@ -3945,11 +4053,13 @@ def _sql_measures(expr: Any, backend: str, measure: str, geodesic: bool = False)
             ~is_empty & is_polygonal, _sql_inscribed_radius(geometry, backend), none
         )
     elif measure == "clearance":
-        # (only PostGIS has `ST_MinimumClearance()`: a DuckDB table takes the lookup path; a
-        # geometry of a single point has no clearance, which PostGIS gives as infinite)
+        # (only PostGIS and Sedona have `ST_MinimumClearance()`: a DuckDB table takes the lookup
+        # path; a geometry of a single point has no clearance, which PostGIS gives as infinite,
+        # and Sedona as the largest double)
         found = _st("ST_MinimumClearance", (dt.geometry,), dt.float64)(geometry)
-        cases.append((found.isinf(), ibis.literal("no_clearance")))
-        value = ibis.ifelse(is_empty | found.isinf(), none, found)
+        no_clearance = found.isinf() | (found >= sys.float_info.max)
+        cases.append((no_clearance, ibis.literal("no_clearance")))
+        value = ibis.ifelse(is_empty | no_clearance, none, found)
     elif measure == "length":
         # (`ST_Length()` of a polygon is 0, and its perimeter is shapely's length)
         perimeter = _st("ST_Perimeter", (dt.geometry,), dt.float64)(geometry)
@@ -3966,6 +4076,7 @@ def _sql_measures(expr: Any, backend: str, measure: str, geodesic: bool = False)
     return value.cast(output), flag
 
 
+@in_sedona
 def with_geo_measure(tbl: Any, measure: Any, name: str) -> tuple[Any, dict[str, Any]]:
     """
     Add the measure of a `pb.geo.area()` (or `length()`, ...) column to a table, as `name`.
