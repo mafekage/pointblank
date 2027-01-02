@@ -568,7 +568,13 @@ def _context(
         return _context_in_memory(shapes.take(others), failing.shapes, geographic, np, shapely)
 
     # Another lazy table: its first rows (which can include failing ones, drawn over in red)
-    frame = nw.from_native(nw_tbl.select(names).head(LAZY_ROWS).collect(), eager_only=True)
+    first = nw_tbl.select(names).head(LAZY_ROWS)
+    if nw_tbl.implementation.is_pyspark() or nw_tbl.implementation.is_pyspark_connect():
+        # (with Sedona's geometry type and Spark's own types as WKB, which they don't collect as)
+        from pointblank._geo_sedona import geometries_as_wkb
+
+        first = nw.from_native(geometries_as_wkb(first.to_native()))
+    frame = nw.from_native(first.collect(), eager_only=True)
     shapes, _, _ = _shapes_of_frame(frame, column, np, shapely)
     context = _context_in_memory(shapes, failing.shapes, geographic, np, shapely)
     failing_shapes = failing.shapes.shifted(np, shapely) if context.frame.shift else failing.shapes
