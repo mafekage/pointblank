@@ -2190,6 +2190,14 @@ _GEO_PART_SHARE = 0.9
 # degrees apart, so that rounding them to 6 decimals can't make the shape cross itself
 _GEO_MIN_EXTENT_PER_VERTEX = 2.5e-5
 
+# The decimals of the coordinates in a projected CRS (a centimetre, in metres), the smallest
+# extent per vertex for them (as `_GEO_MIN_EXTENT_PER_VERTEX` is for 6 decimals), and the default
+# and the largest extent of a line or polygon in it, in metres (converted to the CRS's unit)
+GEO_PROJECTED_DECIMALS = 2
+_GEO_PROJECTED_MIN_EXTENT_PER_VERTEX = 0.25
+_GEO_PROJECTED_DEFAULT_SIZE_M = 1000.0
+_GEO_PROJECTED_MAX_SIZE_M = 1e7
+
 
 @dataclass
 class GeoField(Field):
@@ -2205,11 +2213,14 @@ class GeoField(Field):
         Where the geometries go: a country code, a bounding box, or a polygon. Default is `None`
         (near the row's city).
     size
-        The extent of a line or polygon, in degrees. Default is `None` (`0.01`).
+        The extent of a line or polygon, in degrees (or in the unit of a projected `crs=`).
+        Default is `None` (`0.01` degrees, or 1 km).
     n_points
         The number of vertices of a line or polygon, or a `(min, max)` tuple. Default is `None`.
     format
         `"wkt"` (a `String` column) or `"wkb"` (a `Binary` column). Default is `"wkt"`.
+    crs
+        The CRS of the geometries. Default is `None` (EPSG:4326).
     nullable
         Whether the column can contain null values. Default is `False`.
     null_probability
@@ -2249,15 +2260,20 @@ class GeoField(Field):
     size: float | None = None
     n_points: int | tuple[int, int] | None = None
     format: str = "wkt"
+    crs: Any = None
 
     # Set from `format=`: `"String"` for WKT and `"Binary"` for WKB
     dtype: str = field(default="String", init=False)
 
-    # The geometry types as they're written in `GEO_TYPES`, the `(min, max)` of `n_points=`, and
-    # the region as `pointblank._geo_region.parse_region()` reads it
+    # The geometry types as they're written in `GEO_TYPES`, the `(min, max)` of `n_points=`, the
+    # region as `pointblank._geo_region.parse_region()` reads it, the CRS as text or PROJJSON (as
+    # `col_geo_crs_match()` has it), and the length in metres of the unit of a projected CRS
+    # (`None` for longitude and latitude)
     _types: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
     _n_points: tuple[int, int] | None = field(default=None, init=False, repr=False, compare=False)
     _region: Any = field(default=None, init=False, repr=False, compare=False)
+    _crs: Any = field(default=None, init=False, repr=False, compare=False)
+    _unit: float | None = field(default=None, init=False, repr=False, compare=False)
 
     def _validate(self) -> None:
         """Validate geometry field constraints."""
@@ -2287,14 +2303,24 @@ class GeoField(Field):
             )
         self._types = tuple(dict.fromkeys(known[name.lower()] for name in names))
 
+        # Validate the CRS (the size, the decimals and a bounding box are in its unit)
+        self._crs, self._unit = None, None
+        if self.crs is not None:
+            self._crs, self._unit = _geo_crs(self.crs)
+
         # Validate the size
+        if self._unit is None:
+            largest, what = 90.0, "a number of degrees"
+        else:
+            largest = _GEO_PROJECTED_MAX_SIZE_M / self._unit
+            what = "a length in the unit of the CRS"
         if self.size is not None and (
             isinstance(self.size, bool)
             or not isinstance(self.size, numbers.Real)
-            or not 0 < self.size <= 90
+            or not 0 < self.size <= largest
         ):
             raise ValueError(
-                f"size must be a number of degrees greater than 0 and at most 90, got {self.size!r}"
+                f"size must be {what} greater than 0 and at most {largest:g}, got {self.size!r}"
             )
 
         # Validate the number of vertices
@@ -2322,7 +2348,7 @@ class GeoField(Field):
                     f"A polygon has at least 3 vertices, but n_points is {self.n_points!r}"
                 )
 
-        # Check that the vertices of the lines and polygons are far enough apart for 6 decimals
+        # Check that the vertices of the lines and polygons are far enough apart for the decimals
         for geom_type in self._types:
             if geom_type in ("Point", "MultiPoint"):
                 continue
@@ -2330,10 +2356,11 @@ class GeoField(Field):
             if geom_type.startswith("Multi"):
                 extent *= _GEO_PART_SHARE / GEO_MULTI_PARTS[1]
             most = self.vertex_range(geom_type)[1]
-            if extent / most < _GEO_MIN_EXTENT_PER_VERTEX:
+            if extent / most < self.min_extent_per_vertex:
                 raise ValueError(
                     f"A {geom_type} of size={self.extent} with up to {most} vertices is too small "
-                    "for coordinates with 6 decimals: use a larger size= or fewer n_points="
+                    f"for coordinates with {self.decimals} decimals: use a larger size= or fewer "
+                    "n_points="
                 )
 
         # Validate the region (a country code, a bounding box, or a polygon)
@@ -2342,11 +2369,37 @@ class GeoField(Field):
             from pointblank.generate.geometry import parse_geo_region
 
             self._region = parse_geo_region(self.region)
+            bbox = self._region.bbox
+            if self._unit is not None and bbox is not None and bbox[0] > bbox[2]:
+                raise ValueError(
+                    f"The bounding box in region= ({self.region!r}) has xmin greater than xmax, "
+                    "which is a box that crosses the antimeridian, but a bounding box in a "
+                    "projected crs= is in its coordinates."
+                )
 
     @property
     def extent(self) -> float:
-        """The extent of a line or polygon, in degrees (`size=`, or its default)."""
-        return GEO_DEFAULT_SIZE if self.size is None else float(self.size)
+        """
+        The extent of a line or polygon (`size=`, or its default), in degrees, or in the unit of a
+        projected CRS.
+        """
+        if self.size is not None:
+            return float(self.size)
+        if self._unit is None:
+            return GEO_DEFAULT_SIZE
+        return float(f"{_GEO_PROJECTED_DEFAULT_SIZE_M / self._unit:.2g}")
+
+    @property
+    def decimals(self) -> int:
+        """The decimals of the coordinates: 6 for degrees, and 2 in a projected CRS."""
+        return 6 if self._unit is None else GEO_PROJECTED_DECIMALS
+
+    @property
+    def min_extent_per_vertex(self) -> float:
+        """The smallest extent per vertex of a line or polygon, for the decimals."""
+        if self._unit is None:
+            return _GEO_MIN_EXTENT_PER_VERTEX
+        return _GEO_PROJECTED_MIN_EXTENT_PER_VERTEX
 
     def vertex_range(self, geom_type: str) -> tuple[int, int]:
         """The `(min, max)` number of vertices of a line or of a polygon of the field."""
@@ -2357,12 +2410,51 @@ class GeoField(Field):
         return (max(low, 3), high) if polygon else (low, high)
 
 
+def _geo_crs(crs: Any) -> tuple[Any, float | None]:
+    """
+    The `crs=` of a `geo_field()` as text or PROJJSON, and the length in metres of its unit if
+    it's projected (`None` if it's in longitude and latitude). A CRS that isn't known to be in
+    longitude and latitude without pyproj needs pyproj.
+    """
+    from pointblank._geo import GEO_INSTALL_HINT, crs_label
+    from pointblank._geo_steps import (
+        _GEOGRAPHIC_CRS,
+        _pyproj_crs,
+        _pyproj_or_none,
+        normalize_crs,
+    )
+
+    try:
+        normalized = normalize_crs(crs)
+    except (TypeError, ValueError) as e:
+        raise type(e)(str(e).replace("`crs=`", "The crs= of geo_field()", 1)) from None
+    label = crs_label(normalized)
+    if label is not None and label.upper() in _GEOGRAPHIC_CRS:
+        return normalized, None
+    pyproj = _pyproj_or_none()
+    if pyproj is None:
+        raise ImportError(
+            f"geo_field() needs pyproj for crs={crs!r}, which isn't known to be in longitude and "
+            f"latitude: install it with {GEO_INSTALL_HINT}."
+        )
+    parsed = _pyproj_crs(pyproj, normalized)
+    if parsed.is_geographic:
+        return normalized, None
+    if not parsed.is_projected:
+        raise ValueError(
+            f"The crs= of geo_field() must be in longitude and latitude or projected, but "
+            f"{crs_label(normalized)} is neither."
+        )
+    return normalized, float(parsed.axis_info[0].unit_conversion_factor)
+
+
 def geo_field(
     types: str | list[str] = "Point",
     region: Any = None,
     size: float | None = None,
     n_points: int | tuple[int, int] | None = None,
     format: Literal["wkt", "wkb"] = "wkt",
+    crs: Any = None,
     nullable: bool = False,
     null_probability: float = 0.0,
     unique: bool = False,
@@ -2375,7 +2467,9 @@ def geo_field(
     multi types) when generating synthetic data with `generate_dataset()`. The geometries are in
     longitude and latitude (EPSG:4326), with 6 decimals, as WKT text or as WKB, so the geospatial
     validation steps (e.g., `col_vals_geo_valid()` and `col_vals_geo_in_region()`) can check
-    them.
+    them. With a projected `crs=` (such as a UTM zone), they're in its coordinates instead, with
+    2 decimals (a centimetre, in metres). With `output="geopandas"` in `generate_dataset()`, the
+    column is a GeoSeries with the CRS.
 
     With no `region=`, each geometry is placed in the bounds of the row's city (the city that the
     address presets of `string_field()` use, in the country of the `country=` of
@@ -2400,12 +2494,15 @@ def geo_field(
         the same as `col_vals_geo_in_region()` uses), a bounding box `(xmin, ymin, xmax, ymax)`
         (with `xmin` greater than `xmax` for a box that crosses the antimeridian), or a polygon
         (WKT, GeoJSON, or a shapely geometry). Each geometry is inside the region, so the data
-        passes `col_vals_geo_in_region()` with the same region. Default is `None` (in the bounds
+        passes `col_vals_geo_in_region()` with the same region. With a projected `crs=`, a
+        bounding box or a polygon is in the coordinates of the CRS, while the countries are
+        placed by their boundaries in longitude and latitude. Default is `None` (in the bounds
         of the row's city).
     size
-        The extent of a line or polygon, in degrees (up to `90`). A polygon's vertices are up to
-        `size / 2` from its centre, and the parts of a multi-geometry together span about `size`.
-        Has no effect on points. Default is `None` (`0.01`, about 1 km).
+        The extent of a line or polygon, in degrees (up to `90`), or in the unit of a projected
+        `crs=` (e.g., metres, up to 10,000 km). A polygon's vertices are up to `size / 2` from its
+        centre, and the parts of a multi-geometry together span about `size`. Has no effect on
+        points. Default is `None` (`0.01` degrees, about 1 km, or 1 km in a projected CRS).
     n_points
         The number of vertices of each line or polygon (or of each part of a multi-geometry), as
         a number or a `(min, max)` tuple (each geometry takes a number at random between them). A
@@ -2414,6 +2511,18 @@ def geo_field(
     format
         `"wkt"` (the default) gives a `String` column of WKT, and `"wkb"` a `Binary` column of WKB.
         A WKT column is checked by the geospatial steps with their `format="wkt"`.
+    crs
+        The CRS of the geometries, as `col_geo_crs_match()` takes it: text (e.g.,
+        `"EPSG:32618"`), an EPSG code (e.g., `3978`), a PROJJSON dictionary, or a pyproj `CRS`.
+        A projected CRS needs pyproj: each geometry's centre is placed in longitude and latitude
+        (in the row's city, or in a country of `region=`) and moved to the CRS, where the line or
+        polygon is drawn around it, so the shapes are valid in the CRS's coordinates. It should be
+        a CRS whose area of use covers the places, as a UTM zone covers its own. A CRS in
+        longitude and latitude other than WGS 84 (e.g., NAD83, `4269`) keeps the coordinates of
+        EPSG:4326, which differ from its own by a few metres at most, as the geospatial steps take
+        them to match. The CRS is kept with the data in a GeoDataFrame (`output="geopandas"`) and
+        in a Polars DataFrame, where `col_geo_crs_match()` and the other steps find it. Default is
+        `None` (EPSG:4326, kept only in a GeoDataFrame).
     nullable
         Whether the column can contain null values. Default is `False`.
     null_probability
@@ -2437,15 +2546,18 @@ def geo_field(
     ------
     ValueError
         If `types` has an unknown geometry type, if `size` isn't a number greater than `0` and at
-        most `90`, if `n_points` isn't a number of at least 2 or a `(min, max)` tuple of them (at
-        least 3 for a polygon), if the vertices would be too close together for 6 decimals, if
-        `format` isn't `"wkt"` or `"wkb"`, if `region` can't be read, or if `null_probability` is
-        not between `0.0` and `1.0`. When the data is generated, a `ValueError` is raised if a
-        line or polygon of `size` can't be placed inside `region`.
+        most `90` (or 10,000 km in a projected CRS), if `n_points` isn't a number of at least 2
+        or a `(min, max)` tuple of them (at least 3 for a polygon), if the vertices would be too
+        close together for the decimals, if `format` isn't `"wkt"` or `"wkb"`, if `crs` isn't a
+        CRS in longitude and latitude or a projected one, if `region` can't be read (or is a
+        bounding box across the antimeridian in a projected CRS), or if `null_probability` is not
+        between `0.0` and `1.0`. When the data is generated, a `ValueError` is raised if a line or
+        polygon of `size` can't be placed inside `region`.
     ImportError
-        When the data is generated, if `format="wkb"` or a `region=` of countries or of a polygon
-        is used without shapely 2.1.1 or later. Points and shapes as WKT, with no `region=` or a
-        bounding box, need nothing installed.
+        If a `crs=` that isn't known to be in longitude and latitude is given without pyproj.
+        When the data is generated, if `format="wkb"`, a `region=` of countries or of a polygon,
+        or a projected `crs=` is used without shapely 2.1.1 or later. Points and shapes as WKT in
+        longitude and latitude, with no `region=` or a bounding box, need nothing installed.
 
     Examples
     --------
@@ -2549,6 +2661,34 @@ def geo_field(
 
     The bow ties fail the step, and the other parcels pass. The generator has its own seeded
     `random.Random(0)`, since the `seed=` of `generate_dataset()` doesn't reach it.
+
+    A projected `crs=` gives coordinates in metres (or the CRS's unit), with `size=` and a
+    bounding box in them too. Here, parcels of about 200 m are in a square of 20 km around Lisbon,
+    in UTM zone 29N, and the GeoDataFrame of `output="geopandas"` keeps the CRS:
+
+    ```{python}
+    schema = pb.Schema(
+        parcel=pb.geo_field(
+            types="Polygon",
+            region=(478_000, 4_277_000, 498_000, 4_297_000),
+            size=200,
+            crs="EPSG:32629",
+        ),
+    )
+
+    parcels = pb.generate_dataset(schema, n=20, seed=23, output="geopandas")
+
+    (
+        pb.Validate(data=parcels)
+        .col_geo_crs_match(columns="parcel", crs="EPSG:32629")
+        .col_vals_geo_valid(columns="parcel")
+        .col_vals_le(columns=pb.geo.area("parcel"), value=31_416)
+        .interrogate()
+    )
+    ```
+
+    The parcels are in the CRS and valid, and their areas are in square metres: each is under
+    π × 100² m², since a polygon's vertices are at most `size / 2` from its centre.
     """
     return GeoField(
         types=types,
@@ -2556,6 +2696,7 @@ def geo_field(
         size=size,
         n_points=n_points,
         format=format,
+        crs=crs,
         nullable=nullable,
         null_probability=null_probability,
         unique=unique,
