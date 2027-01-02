@@ -2762,11 +2762,19 @@ def interrogate_within_spec(
     if is_polars_lazy:
         nw_tbl = cast(Any, nw_tbl).collect()
 
+    # A PySpark DataFrame has its distinct values checked, and the results joined back to it in
+    # Spark, so that its rows aren't collected
+    is_spark = nw_tbl.implementation.is_pyspark() or nw_tbl.implementation.is_pyspark_connect()
+
+    distinct = [row for row, _ in _distinct_with_counts(nw_tbl, [column])] if is_spark else []
+
     # Get the column data as a list
-    col_data: Any = nw_tbl.select(column).to_native()
+    col_data: Any = None if is_spark else nw_tbl.select(column).to_native()
 
     # Convert to list based on backend - type varies so use duck typing
-    if nw_tbl.implementation.is_pyarrow():
+    if is_spark:
+        col_list = [row[column] for row in distinct]
+    elif nw_tbl.implementation.is_pyarrow():
         col_list = col_data[column].to_pylist()
     elif hasattr(col_data, "to_list"):  # pragma: no cover  # Polars
         col_list = col_data[column].to_list()  # type: ignore[index]
@@ -2813,6 +2821,24 @@ def interrogate_within_spec(
         is_valid_list = check_postal_code(col_list, country=country)
     else:
         raise ValueError(f"Unknown specification type: {spec}")
+
+    if is_spark:
+        lookup = _value_lookup(
+            nw_tbl,
+            [column],
+            distinct,
+            {"pb_is_good_2": (list(is_valid_list), "boolean")},
+            step="col_vals_within_spec",
+        )
+        return (
+            nw_tbl.join(lookup, on=[column], how="left")
+            .with_columns(
+                pb_is_good_=(nw.col(column).is_null() & na_pass)
+                | nw.col("pb_is_good_2").fill_null(False)
+            )
+            .drop("pb_is_good_2")
+            .to_native()
+        )
 
     # Create result table with validation results
     # For Ibis tables, execute to get a materialized dataframe first
