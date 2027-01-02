@@ -63,7 +63,7 @@ Pointblank provides helper functions for defining typed columns with constraints
 | `datetime_field()` | Datetime columns | `min_date`, `max_date` |
 | `time_field()` | Time columns | `min_time`, `max_time` |
 | `duration_field()` | Duration columns | `min_duration`, `max_duration` |
-| `geo_field()` | Geometry columns (WKT or WKB) | `types`, `region`, `size`, `n_points`, `format` |
+| `geo_field()` | Geometry columns (WKT or WKB) | `types`, `region`, `size`, `n_points`, `format`, `crs` |
 | `profile_fields()` | Bundled person-profile fields | `set`, `split_name`, `include`, `exclude`, `prefix` |
 
 ### Integer Fields
@@ -220,6 +220,38 @@ Shapes as WKT need nothing beyond Pointblank itself, while WKB and a `region=` o
 polygon need shapely (installed with `pip install "pointblank[geo]"`). A custom `generator=` can
 give faulty geometries, to check that a validation catches them.
 
+With `crs=` set to a projected CRS (such as a UTM zone), the geometries are made in its
+coordinates instead, with two decimals. Then `size=` is a length in the CRS's unit (1 km in it by
+default), and a bounding box or polygon `region=` is in its coordinates, while a country is still
+given by its code. With `output="geopandas"`, the data is a GeoDataFrame whose geometry columns
+carry their CRS, so the steps that need one find it:
+
+```{python}
+schema = pb.Schema(
+    parcel=pb.geo_field(
+        types="Polygon",
+        region=(478_000, 4_277_000, 498_000, 4_297_000),
+        size=200,
+        crs="EPSG:32629",
+    ),
+)
+
+parcels = pb.generate_dataset(schema, n=20, seed=23, output="geopandas")
+
+(
+    pb.Validate(data=parcels)
+    .col_geo_crs_match(columns="parcel", crs="EPSG:32629")
+    .col_vals_geo_valid(columns="parcel")
+    .col_vals_le(columns=pb.geo.area("parcel"), value=31_416)
+    .interrogate()
+)
+```
+
+Each parcel is at most 200 m across, so its area in square metres is below that of a circle with a
+radius of 100 m. A projected `crs=` needs pyproj (also in `pointblank[geo]`), and a CRS in
+longitude and latitude other than WGS 84 only labels the geometries: a Polars DataFrame keeps the
+CRS of each field, for the steps to read.
+
 ## Available Presets
 
 The `preset=` parameter in `string_field()` supports many data types:
@@ -338,7 +370,8 @@ pb.preview(pandas_df)
 ```
 
 Both formats work seamlessly with Pointblank's validation functions, so you can choose whichever
-fits best with your existing data pipeline.
+fits best with your existing data pipeline. A schema with a `geo_field()` can also give a
+GeoPandas GeoDataFrame, with `output="geopandas"` (see [Geometry Fields](#geometry-fields)).
 
 ## Using Generated Data for Validation Testing
 
