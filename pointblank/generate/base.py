@@ -25,7 +25,7 @@ class GeneratorConfig:
     seed
         Random seed for reproducibility.
     output
-        Output format: `"polars"`, `"pandas"`, or `"dict"`.
+        Output format: `"polars"`, `"pandas"`, `"geopandas"`, or `"dict"`.
     country
         Country code(s) for realistic data generation. Accepts: (1) a single ISO 3166-1
         alpha-2/alpha-3 code (e.g., `"US"`, `"DEU"`), (2) a list of codes for uniform mixing (e.g.,
@@ -47,7 +47,7 @@ class GeneratorConfig:
 
     n: int = 100
     seed: int | None = None
-    output: Literal["polars", "pandas", "dict"] = "polars"
+    output: Literal["polars", "pandas", "geopandas", "dict"] = "polars"
     country: str | list[str] | dict[str, float] = "US"
     shuffle: bool = True
     weighted: bool = True

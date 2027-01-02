@@ -5,12 +5,13 @@ BigQuery (and parse it with sqlglot) with no connection: none of it has been run
 
 from __future__ import annotations
 
+import re
 import types
 
 import pytest
 
 import pointblank as pb
-from pointblank import _geo, _geo_steps
+from pointblank import _geo, _geo_pairs, _geo_steps
 from pointblank._constants_translations import NOTES_TEXT
 from pointblank._geo_region import parse_region
 from pointblank._interrogation import StepEvaluationError
@@ -251,7 +252,7 @@ def _with_values(table, **kwargs):
     return _geo.with_geo_values(
         table,
         "g",
-        step="col_vals_geo_not_overlapping",
+        step="col_vals_geo_coverage",
         added={"pb_x_": "boolean"},
         compute=lambda geometries: {"pb_x_": [True] * len(geometries.geoms)},
         **kwargs,
@@ -301,6 +302,164 @@ def test_not_stacked_reads_wkb(table, on_bigquery, monkeypatch):
     [sql_lookup] = lookups
     assert sql_lookup(table, "bigquery")
     assert not sql_lookup(table, "duckdb")
+
+
+def _queries(monkeypatch):
+    # (the SQL of each query that a step would run, which gives no rows; a count gives 1)
+    queries = []
+    pa = pytest.importorskip("pyarrow")
+    from ibis.expr.types import Scalar, Table
+
+    def table_to_pyarrow(self, *args, **kwargs):
+        queries.append(_sql(self))
+        return pa.table({name: pa.array([], pa.null()) for name in self.columns})
+
+    def scalar_to_pyarrow(self, *args, **kwargs):
+        queries.append(_sql(self.as_table()))
+        return pa.scalar(1)
+
+    monkeypatch.setattr(Table, "to_pyarrow", table_to_pyarrow)
+    monkeypatch.setattr(Scalar, "to_pyarrow", scalar_to_pyarrow)
+    return queries
+
+
+def test_not_overlapping_in_bigquery(table):
+    results, _ = _geo_pairs._sql_overlaps(table, "g", "bigquery", 10.0)
+    sql = _sql(results)
+
+    # (joined on `ST_DWITHIN()`, with the areas in square metres)
+    assert "st_dwithin(" in sql
+    assert "st_geogfromwkb(" in sql
+    assert "st_area(st_intersection(" in sql
+    assert "cast(null as geography)" in sql
+    for name in ("st_isvalid", "st_makevalid", "st_collectionextract", "st_xmin", "as geometry"):
+        assert name not in sql
+
+
+def test_not_stacked_within_in_bigquery(table, monkeypatch):
+    results, fetch, near_of = _geo_pairs._sql_near_copies(table, "g", "bigquery", 50.0, 1)
+    sql = _sql(results)
+
+    assert "st_hausdorffdwithin(" in sql
+    assert "st_dwithin(" in sql
+    for name in ("st_buffer", "st_covers", "st_makevalid", "st_normalize"):
+        assert name not in sql
+
+    # (the geographies that the note lists are paired in BigQuery when they're fetched)
+    queries = _queries(monkeypatch)
+    assert fetch(5) == []
+    [top, pairs] = queries
+    assert "to_hex(st_asbinary(" in top
+    assert "st_hausdorffdwithin(" in pairs
+    near = near_of(["a", "b"])
+    assert near("a", "a")
+    assert not near("a", "b")
+
+
+def test_not_isolated_in_bigquery(table, monkeypatch):
+    results, listing = _geo_pairs._sql_isolated(table, "g", "bigquery", 50.0, 1)
+    sql = _sql(results)
+
+    assert "st_distance(" in sql
+    assert "st_dwithin(" in sql
+    assert "st_makevalid" not in sql
+
+    queries = _queries(monkeypatch)
+    assert listing() == (1, [])
+    assert len(queries) == 2
+    assert all("to_hex(st_asbinary(" in query for query in queries)
+
+
+def test_not_isolated_points_in_bigquery(table, on_bigquery, monkeypatch):
+    # (a column of points is checked in BigQuery too, in metres, rather than on a grid)
+    called = []
+
+    def isolated_counts(*args, **kwargs):
+        called.append(args)
+        raise _Stop
+
+    monkeypatch.setattr(_geo_pairs, "isolated_counts", isolated_counts)
+    monkeypatch.setattr(_geo_steps, "_count", lambda results, condition: 0)
+    with pytest.raises(_Stop):
+        _geo_steps.interrogate_geo_not_isolated(table, "g", 50.0, 1, None, False)
+    assert len(called) == 1
+
+
+def test_not_dangling_in_bigquery(table):
+    sql = _sql(_geo_pairs._sql_dangles(table, "g", "bigquery", 1.0))
+
+    assert "st_dwithin(" in sql
+    # (the parts are taken from `ST_DUMP()`)
+    assert "st_dump(" in sql
+    assert "safe_offset(" in sql
+    assert "st_startpoint(" in sql
+    for name in ("st_geometryn", "st_geomfromwkb", "st_makevalid"):
+        assert name not in sql
+
+
+@pytest.mark.parametrize("at", ["vertices", "ends"])
+def test_noded_in_bigquery(table, at):
+    sql = _sql(_geo_pairs._sql_crossings(table, "g", "bigquery", at))
+
+    assert "st_dwithin(" in sql
+    assert "st_dump(st_intersection(" in sql
+    assert "st_pointn(" in sql
+    # (a line is checked against itself by joining its own segments)
+    assert "st_makeline(" in sql
+    assert "st_union_agg(" in sql
+    assert bool(re.search(r"st_union\(\s*array\(", sql)) is (at == "vertices")
+    for name in (
+        "st_points(",
+        "st_collectionextract",
+        "st_issimple",
+        "st_difference",
+        "st_geometryn",
+    ):
+        assert name not in sql
+
+
+@pytest.mark.parametrize(
+    "step, sql_function, args",
+    [
+        (_geo_pairs.interrogate_geo_not_overlapping, "_sql_overlaps", (10.0,)),
+        (_geo_pairs.interrogate_geo_not_dangling, "_sql_dangles", (1.0,)),
+        (_geo_pairs.interrogate_geo_noded, "_sql_crossings", ("vertices",)),
+    ],
+)
+def test_checks_across_rows_run_in_bigquery(
+    table, on_bigquery, monkeypatch, step, sql_function, args
+):
+    calls = _captured_lookup(monkeypatch)
+    called = []
+
+    def in_sql(native, column, backend, *rest):
+        called.append(backend)
+        raise _Stop
+
+    monkeypatch.setattr(_geo_pairs, sql_function, in_sql)
+    with pytest.raises(_Stop):
+        step(table, "g", *args, None, False)
+
+    assert called == ["bigquery"]
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "step, values, key",
+    [
+        ("col_vals_geo_not_stacked", {"max_rows": 1}, "bigquery_shapely"),
+        ("col_vals_geo_not_stacked", {"max_rows": 1, "within": None}, "bigquery_shapely"),
+        ("col_vals_geo_not_stacked", {"max_rows": 1, "within": 10.0}, "bigquery_geodesic"),
+        ("col_vals_geo_not_isolated", {"max_distance": 10.0}, "bigquery_geodesic"),
+        ("col_vals_geo_noded", {"at": "ends"}, "bigquery_geodesic"),
+        ("col_vals_geo_coverage", {}, "bigquery_shapely"),
+        ("col_vals_geo_valid", {}, "bigquery_valid"),
+    ],
+)
+def test_note_key(step, values, key):
+    from pointblank.validate import _geo_bigquery_note_key
+
+    assert _geo_bigquery_note_key(step, values) == key
 
 
 @pytest.mark.parametrize(
@@ -387,3 +546,6 @@ def test_note_text():
 
     _, text = _create_geo_bigquery_note("bigquery_sphere", lang="fr")
     assert text.startswith("BigQuery mesure une géographie sur une sphère")
+
+    _, text = _create_geo_bigquery_note("bigquery_geodesic")
+    assert "in metres, and its areas in square metres" in text

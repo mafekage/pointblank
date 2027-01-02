@@ -733,15 +733,18 @@ def _table_geometry_column(nw_tbl: Any, arg: str = "region") -> str:
     of the rows): its active geometry, or else its only one.
     """
     from pointblank._geo import _native_kind
+    from pointblank._geo_sedona import sedona_columns, spark_geo_columns
 
     native = nw_tbl.to_native()
     active = getattr(native, "_geometry_column_name", None)
     if isinstance(active, str) and active in native.columns:
         return active
+    # (with the columns of Sedona's geometry type and Spark's own types of a PySpark DataFrame)
+    spatial = {*sedona_columns(native), *spark_geo_columns(native)}
     names = [
         name
         for name in nw_tbl.collect_schema().names()
-        if _native_kind(nw_tbl, name) not in (None, "text")
+        if name in spatial or _native_kind(nw_tbl, name) not in (None, "text")
     ]
     if len(names) != 1:
         found = "no geometry column" if not names else f"{len(names)} geometry columns"
@@ -762,6 +765,11 @@ def _table_values(tbl: Any, key: str | None = None) -> tuple[list[Any], str, lis
 
     nw_tbl = nw.from_native(tbl)
     column = _table_geometry_column(nw_tbl, arg="region" if key is None else "ref_table")
+    if nw_tbl.implementation.is_pyspark() or nw_tbl.implementation.is_pyspark_connect():
+        # (with Sedona's geometry type and Spark's own types as WKB, which they don't collect as)
+        from pointblank._geo_sedona import geometries_as_wkb
+
+        nw_tbl = nw.from_native(geometries_as_wkb(nw_tbl.to_native()))
     kind = _native_kind(nw_tbl, column)
     keys = [] if key is None else [key]
     if kind == SQL:

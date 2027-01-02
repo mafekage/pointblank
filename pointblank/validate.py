@@ -7152,7 +7152,9 @@ def _collect_extract(frame: Any) -> Any:
     `_extract_collect_backend()` gives.
 
     The geometry columns of a database table are collected as WKB (binary): Ibis would give them
-    as the `geoarrow.wkb` extension type, which Polars before 2.0 can't take.
+    as the `geoarrow.wkb` extension type, which Polars before 2.0 can't take. So are those of
+    Sedona's geometry type of a PySpark DataFrame, which would be Sedona's own format, and of
+    Spark's own `GEOMETRY` and `GEOGRAPHY` types, which PySpark can't collect with a null.
     """
     backend = _extract_collect_backend()
     if frame.implementation == nw.Implementation.IBIS:
@@ -7160,6 +7162,10 @@ def _collect_extract(frame: Any) -> Any:
         if backend == "polars":
             table = _ibis_intervals_as_text(table)
         frame = nw.from_native(table)
+    elif frame.implementation.is_pyspark() or frame.implementation.is_pyspark_connect():
+        from pointblank._geo_sedona import geometries_as_wkb
+
+        frame = nw.from_native(geometries_as_wkb(frame.to_native()))
     return frame.collect(backend=cast(Literal["polars", "pandas"] | None, backend))
 
 
@@ -20487,9 +20493,9 @@ class Validate:
         nothing installed. Geometry columns in memory are compared with shapely (`pip install
         "pointblank[geo]"`). The geometry column of a DuckDB or PostGIS table is compared in the
         database, and its binary or text columns have their distinct values decoded and compared. A
-        BigQuery `GEOGRAPHY` column has its distinct geographies read as WKB and compared with
-        shapely, which takes their edges to be straight in longitude and latitude (BigQuery's are
-        geodesics).
+        BigQuery `GEOGRAPHY` column with `within=` is compared in BigQuery, whose edges are
+        geodesics, with `within=` in metres; without it, its distinct geographies are read as WKB
+        and compared with shapely, which takes their edges to be straight in longitude and latitude.
 
         Parameters
         ----------
@@ -20514,9 +20520,9 @@ class Validate:
             greater than 0, in the units of the column's CRS (see above). For coordinates in
             longitude and latitude it's in degrees, where `0.0001` is about 11 m, `0.001` about
             110 m, and `0.01` about 1.1 km from north to south; from east to west a degree is
-            shorter away from the equator (about 0.7 times as long at 45 degrees of latitude). The
-            default, `None`, counts only the rows at the same location. It can't be given with
-            `decimals=`.
+            shorter away from the equator (about 0.7 times as long at 45 degrees of latitude). For
+            a BigQuery `GEOGRAPHY` column it's in metres. The default, `None`, counts only the rows
+            at the same location. It can't be given with `decimals=`.
         format
             How the geometries of a column of text or binary values are written: `"wkt"` for
             text (which is required, since a text column isn't taken to hold geometries
@@ -21004,8 +21010,8 @@ class Validate:
         geometry column of a DuckDB or PostGIS table is compared in the database, with its polygons
         paired by their bounds (in DuckDB) or by the column's spatial index (in PostGIS), and its
         binary or text columns have their distinct values decoded and compared. A BigQuery
-        `GEOGRAPHY` column has its distinct geographies read as WKB and compared with shapely, which
-        takes their edges to be straight in longitude and latitude (BigQuery's are geodesics).
+        `GEOGRAPHY` column is compared in BigQuery, with its polygons paired by `ST_DWITHIN()`,
+        and its areas, whose edges are geodesics, in square metres.
 
         Parameters
         ----------
@@ -21018,8 +21024,8 @@ class Validate:
             spatial type of a DuckDB, PostGIS, or BigQuery table.
         max_overlap
             The largest area that a polygon can share with that of another row, in the units of
-            the CRS, squared, as a number of at least 0. The default is `0`, with which polygons
-            can only touch.
+            the CRS, squared (in square metres for a BigQuery `GEOGRAPHY` column), as a number of
+            at least 0. The default is `0`, with which polygons can only touch.
         format
             How the geometries of a column of text or binary values are written: `"wkt"` for
             text (which is required, since a text column isn't taken to hold geometries
@@ -21516,9 +21522,8 @@ class Validate:
         geometry column of a DuckDB or PostGIS table is compared in the database, with the ends
         paired with the lines near them by their bounds (in DuckDB) or by the column's spatial index
         (in PostGIS), and its binary or text columns have their distinct values decoded and
-        compared. A BigQuery `GEOGRAPHY` column has its distinct geographies read as WKB and
-        compared with shapely, which takes their edges to be straight in longitude and latitude
-        (BigQuery's are geodesics).
+        compared. A BigQuery `GEOGRAPHY` column is compared in BigQuery, whose edges are geodesics,
+        with its distances in metres.
 
         Parameters
         ----------
@@ -21535,7 +21540,8 @@ class Validate:
             every line is a dead end, and passes. For coordinates in longitude and latitude it's
             in degrees, where `0.00001` is about 1.1 m, `0.0001` about 11 m, and `0.001` about
             110 m from north to south; from east to west a degree is shorter away from the equator
-            (about 0.7 times as long at 45 degrees of latitude).
+            (about 0.7 times as long at 45 degrees of latitude). For a BigQuery `GEOGRAPHY` column
+            it's in metres.
         format
             How the geometries of a column of text or binary values are written: `"wkt"` for
             text (which is required, since a text column isn't taken to hold geometries
@@ -21762,8 +21768,8 @@ class Validate:
         geometry column of a DuckDB or PostGIS table is compared in the database, with the lines
         paired by their bounds (in DuckDB) or by the column's spatial index (in PostGIS), and its
         binary or text columns have their distinct values decoded and compared. A BigQuery
-        `GEOGRAPHY` column has its distinct geographies read as WKB and compared with shapely, which
-        takes their edges to be straight in longitude and latitude (BigQuery's are geodesics).
+        `GEOGRAPHY` column is compared in BigQuery, whose edges are geodesics, with the lengths of
+        the stretches in metres (and a point within a micrometre of a vertex taken to be at it).
 
         Parameters
         ----------
@@ -22022,8 +22028,8 @@ class Validate:
         are decoded with shapely (`pip install "pointblank[geo]"`), and those of a DuckDB, PostGIS,
         or BigQuery table in the database. When the column has a geometry that isn't a point, its
         distinct geometries are paired by a spatial index and compared with shapely, and those of a
-        DuckDB or PostGIS table are compared in the database (those of a BigQuery table are read as
-        WKB).
+        DuckDB or PostGIS table are compared in the database. A BigQuery `GEOGRAPHY` column, even
+        of points, is compared in BigQuery, whose edges are geodesics, with its distances in metres.
 
         Parameters
         ----------
@@ -22040,7 +22046,8 @@ class Validate:
             than 0, in the units of the column's CRS. For coordinates in longitude and latitude it's
             in degrees, where `0.001` is about 110 m, `0.01` about 1.1 km, and `0.1` about 11 km
             from north to south; from east to west a degree is shorter away from the equator
-            (about 0.7 times as long at 45 degrees of latitude).
+            (about 0.7 times as long at 45 degrees of latitude). For a BigQuery `GEOGRAPHY` column
+            it's in metres.
         min_rows
             The fewest other rows that must have a geometry within `max_distance=` of each row's
             geometry, as a whole number of at least 1. The default is `1`, with which a row fails
@@ -27446,10 +27453,23 @@ class Validate:
 
                         if is_bigquery_geography(data_tbl_step, column):
                             bq_note_html, bq_note_text = _create_geo_bigquery_note(
-                                _GEO_BIGQUERY_NOTES[assertion_type], lang=self._normalized_lang()
+                                _geo_bigquery_note_key(assertion_type, value),
+                                lang=self._normalized_lang(),
                             )
                             validation._add_note(
                                 key="geo_bigquery", markdown=bq_note_html, text=bq_note_text
+                            )
+                    if assertion_type in _GEO_SPARK_GEOGRAPHY_STEPS:
+                        from pointblank._geo_sedona import is_spark_geography
+
+                        if is_spark_geography(data_tbl_step, column):
+                            geog_note_html, geog_note_text = _create_geo_bigquery_note(
+                                "spark_geography", lang=self._normalized_lang()
+                            )
+                            validation._add_note(
+                                key="geo_spark_geography",
+                                markdown=geog_note_html,
+                                text=geog_note_text,
                             )
 
                 except (StepEvaluationError, FieldPathError) as e:
@@ -41379,17 +41399,46 @@ def _create_geo_measure_note(
 
 
 # The sentence (`geo_note_<key>` in `NOTES_TEXT`) of the note on how each geospatial step checks a
-# BigQuery `GEOGRAPHY` column
+# BigQuery `GEOGRAPHY` column (see `_geo_bigquery_note_key()`): the checks across rows are run in
+# BigQuery, in metres, but for the coverage, which BigQuery has no function for
 _GEO_BIGQUERY_NOTES = {
     "col_vals_geo_valid": "bigquery_valid",
     "col_vals_geo_in_region": "bigquery_in_region",
     "col_vals_geo_precision": "bigquery_precision",
-    "col_vals_geo_not_stacked": "bigquery_shapely",
-    "col_vals_geo_not_overlapping": "bigquery_shapely",
+    "col_vals_geo_not_stacked": "bigquery_geodesic",
+    "col_vals_geo_not_overlapping": "bigquery_geodesic",
     "col_vals_geo_coverage": "bigquery_shapely",
-    "col_vals_geo_not_dangling": "bigquery_shapely",
-    "col_vals_geo_noded": "bigquery_shapely",
-    "col_vals_geo_not_isolated": "bigquery_shapely",
+    "col_vals_geo_not_dangling": "bigquery_geodesic",
+    "col_vals_geo_noded": "bigquery_geodesic",
+    "col_vals_geo_not_isolated": "bigquery_geodesic",
+}
+
+
+def _geo_bigquery_note_key(assertion_type: str, values: Any) -> str:
+    """
+    The sentence of the note on how a geospatial step checked a BigQuery `GEOGRAPHY` column (see
+    `_GEO_BIGQUERY_NOTES`): `col_vals_geo_not_stacked()` without `within=` compares the
+    geographies' keys, which are read as WKB and made with shapely.
+    """
+    if assertion_type == "col_vals_geo_not_stacked" and not (
+        isinstance(values, dict) and values.get("within") is not None
+    ):
+        return "bigquery_shapely"
+    return _GEO_BIGQUERY_NOTES[assertion_type]
+
+
+# The steps whose checks of a column of Spark's own `GEOGRAPHY` type (read as WKB, and checked
+# with shapely) depend on the edges of its geometries, whose note says that shapely takes them to
+# be straight in longitude and latitude
+_GEO_SPARK_GEOGRAPHY_STEPS = {
+    "col_vals_geo_valid",
+    "col_vals_geo_in_region",
+    "col_vals_geo_not_stacked",
+    "col_vals_geo_not_overlapping",
+    "col_vals_geo_coverage",
+    "col_vals_geo_not_dangling",
+    "col_vals_geo_noded",
+    "col_vals_geo_not_isolated",
 }
 
 
@@ -41411,7 +41460,8 @@ def _geo_measure_bigquery_key(info: dict[str, Any]) -> str | None:
 def _create_geo_bigquery_note(key: str, lang: str = "en") -> tuple[str, str]:
     """
     Create the note on how a step checked a BigQuery `GEOGRAPHY` column (HTML and plain text):
-    the sentence `geo_note_<key>` of `NOTES_TEXT` (see `_GEO_BIGQUERY_NOTES`).
+    the sentence `geo_note_<key>` of `NOTES_TEXT` (see `_GEO_BIGQUERY_NOTES`). (So is the note on
+    a column of Spark's own `GEOGRAPHY` type, whose key is `spark_geography`.)
     """
     text = _GeoNoteText(lang)(key)
     return _note_html(text), text

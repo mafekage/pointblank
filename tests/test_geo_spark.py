@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 
 import pytest
@@ -365,3 +366,133 @@ def test_z_order():
         _geo_spark._z_order(np.array([top]), np.array([top]))[0]
         == 2 ** (2 * _geo_spark._Z_BITS) - 1
     )
+
+
+def _spark_geo_table(spark, data, dtype):
+    # A PySpark DataFrame of a Polars one with its geometry column of Spark's own `GEOMETRY` or
+    # `GEOGRAPHY` type (of Spark 4.1) `dtype`, e.g. `geometry(3857)` (whose geometries have the
+    # SRID of the type, or 3857 and 4326 in turn for `geometry(any)`)
+    types = pytest.importorskip("pyspark.sql.types")
+    if not hasattr(types, "GeometryType"):
+        pytest.skip("Spark's own geometry types need PySpark 4.1")
+    spark.conf.set("spark.sql.geospatial.enabled", "true")
+    kind, srid = dtype.rstrip(")").split("(")
+    geo_type = types.GeometryType if kind == "geometry" else types.GeographyType
+    value = types.Geometry if kind == "geometry" else types.Geography
+    fields = [
+        types.StructField(name, geo_type("ANY" if srid == "any" else int(srid)))
+        if name == GEOM
+        else _spark_table(spark, data.select(name)).schema.fields[0]
+        for name in data.columns
+    ]
+    rows = [
+        tuple(
+            value(bytearray(wkb), (3857, 4326)[k % 2] if srid == "any" else int(srid))
+            if name == GEOM and wkb is not None
+            else wkb
+            for name, wkb in row.items()
+        )
+        for k, row in enumerate(data.iter_rows(named=True))
+    ]
+    return spark.createDataFrame(rows, types.StructType(fields))
+
+
+def _with_crs(data, dtype):
+    # The Polars table as a PyArrow one whose geometry column has the CRS of the SRID of a Spark
+    # type (`_spark_geo_table()`), or the Polars table if it has none (or the geometries have two)
+    srid = dtype.rstrip(")").split("(")[1]
+    if srid in ("0", "any"):
+        return data
+    pa = pytest.importorskip("pyarrow")
+    table = data.to_arrow()
+    metadata = {
+        "ARROW:extension:name": "geoarrow.wkb",
+        "ARROW:extension:metadata": json.dumps({"crs": f"EPSG:{srid}"}),
+    }
+    field = pa.field(GEOM, pa.binary(), metadata=metadata)
+    return table.set_column(
+        table.schema.get_field_index(GEOM), field, table[GEOM].cast(pa.binary())
+    )
+
+
+SPARK_GEO_TYPES = ["geometry(0)", "geometry(3857)", "geometry(any)", "geography(4326)"]
+
+
+@pytest.mark.parametrize("dtype", SPARK_GEO_TYPES)
+@pytest.mark.parametrize(
+    "case", ["valid", "type", "in_region", "area", "not_stacked", "not_overlapping", "noded"]
+)
+def test_steps_of_spark_geometry_types(spark, case, dtype):
+    # (the geometries are read as WKB, and checked as those of a binary column are)
+    name, step = {**ROW_STEPS, **PAIR_STEPS}[case]
+    data = DATA[name]
+    validation = step(pb.Validate(_spark_geo_table(spark, data, dtype))).interrogate()
+    expected = step(pb.Validate(_with_crs(data, dtype))).interrogate()
+    info, expected_info = validation.validation_info[0], expected.validation_info[0]
+    assert not info.eval_error
+    assert (info.n_passed, info.n_failed) == (expected_info.n_passed, expected_info.n_failed)
+    notes = dict(info.notes)
+    if dtype.startswith("geography") and case not in ("type", "area"):
+        # (a note says that shapely takes the edges to be straight in longitude and latitude)
+        note = notes.pop("geo_spark_geography")["text"]
+        assert note.startswith("The Spark geographies were read as WKB and checked with shapely")
+    assert notes == expected_info.notes
+    if "pb_reason_" in nw.from_native(expected.get_data_extracts(i=1, frame=True)).columns:
+        assert _reasons(validation) == _reasons(expected)
+
+    # (the extract has the geometries as WKB, since PySpark can't collect a geometry column with
+    # a null)
+    extract = nw.from_native(validation.get_data_extracts(i=1, frame=True))
+    assert extract.schema[GEOM] == nw.Binary
+
+
+def test_spark_geometry_types_in_maps_and_regions(spark):
+    # (the first rows of the table of a step's map, and the polygons of a region's table, are
+    # collected with the geometries as WKB, since PySpark can't collect them with a null)
+    from pointblank._geo_map import step_map
+
+    tbl = _spark_geo_table(spark, POLYGONS, "geometry(0)")
+    validation = pb.Validate(tbl).col_vals_geo_valid(GEOM).interrogate()
+    extract = validation.get_data_extracts(i=1, frame=True)
+    # (the valid polygons are drawn in grey, around the failing ones)
+    assert 'fill="#9A9A9A"' in step_map(tbl, GEOM, extract, shown=10)
+
+    wkb = [shapely.to_wkb(box(0, 40, 10, 50)), None]
+    region = pl.DataFrame({GEOM: pl.Series(wkb, dtype=pl.Binary)})
+    validation = (
+        pb.Validate(POINTS)
+        .col_vals_geo_in_region(GEOM, region=_spark_geo_table(spark, region, "geometry(4326)"))
+        .interrogate()
+    )
+    expected = pb.Validate(POINTS).col_vals_geo_in_region(GEOM, region=region).interrogate()
+    info, expected_info = validation.validation_info[0], expected.validation_info[0]
+    assert not info.eval_error
+    assert (info.n_passed, info.n_failed) == (expected_info.n_passed, expected_info.n_failed)
+
+
+@pytest.mark.parametrize(
+    "dtype, note",
+    [
+        ("geometry(3857)", "The CRS of `geometry` is EPSG:3857."),
+        ("geography(4326)", "The CRS of `geometry` is EPSG:4326, not EPSG:3857."),
+        (
+            "geometry(0)",
+            "`geometry` has no CRS (its geometries have no SRID), so it doesn't match EPSG:3857.",
+        ),
+        (
+            "geometry(any)",
+            "The geometries of `geometry` have different CRSs (EPSG:3857 and EPSG:4326), so the "
+            "column doesn't match EPSG:3857.",
+        ),
+    ],
+)
+def test_crs_of_spark_geometry_types(spark, dtype, note):
+    tbl = _spark_geo_table(spark, POINTS, dtype)
+    validation = pb.Validate(tbl).col_geo_crs_match(GEOM, crs=3857).interrogate()
+    assert validation.validation_info[0].notes["geo_crs_match"]["text"] == note
+
+    schema = {name: dtype for name, dtype in pb.Schema(tbl=tbl).columns}
+    assert schema[GEOM] == {
+        "geometry(3857)": "geometry[EPSG:3857]",
+        "geography(4326)": "geography[EPSG:4326]",
+    }.get(dtype, "geometry")

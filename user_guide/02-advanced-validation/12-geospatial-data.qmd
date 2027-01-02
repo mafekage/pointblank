@@ -1528,8 +1528,22 @@ check a `GEOGRAPHY` in their own way, and say so in a note:
   `ST_PERIMETER()`), which measure on a sphere, within about 1% of the WGS 84 ellipsoid. A planar
   area or length (in degrees), [`geo.inscribed_radius()`](`pointblank.geo.inscribed_radius`), and
   [`geo.clearance()`](`pointblank.geo.clearance`) are computed with shapely.
-- The checks across rows read the distinct geographies as WKB and check them with shapely, as they
-  do for a database without spatial functions.
+- The checks across rows run in BigQuery too, with the rows joined to those near them by
+  `ST_DWITHIN()`, but on the sphere, so their distances are in metres: the `within=` of
+  [`Validate.col_vals_geo_not_stacked()`](`Validate.col_vals_geo_not_stacked`), the
+  `max_distance=` of
+  [`Validate.col_vals_geo_not_isolated()`](`Validate.col_vals_geo_not_isolated`) (for points
+  too), and the `tolerance=` of
+  [`Validate.col_vals_geo_not_dangling()`](`Validate.col_vals_geo_not_dangling`). The `max_overlap=`
+  of [`Validate.col_vals_geo_not_overlapping()`](`Validate.col_vals_geo_not_overlapping`) is in
+  square metres, and [`Validate.col_vals_geo_noded()`](`Validate.col_vals_geo_noded`) takes a
+  crossing within a micrometre of a vertex to be at it. The results can differ from those of the
+  same geometries in DuckDB or PostGIS, whose edges are straight in longitude and latitude.
+- The coverage of [`Validate.col_vals_geo_coverage()`](`Validate.col_vals_geo_coverage`), which
+  BigQuery has no function for, and the stacked locations of
+  [`Validate.col_vals_geo_not_stacked()`](`Validate.col_vals_geo_not_stacked`) without `within=`
+  read the distinct geographies as WKB and check them with shapely, as they do for a database
+  without spatial functions.
 
 Wherever shapely checks a geography, it takes the edges to be straight in longitude and latitude,
 which differs from BigQuery's geodesics for long edges. A `GEOGRAPHY` has no Z or M, so
@@ -1592,6 +1606,38 @@ The executors need shapely (2.1.1 or later) and pointblank installed in their Py
 the driver does, since the UDFs call pointblank's own functions. If shapely is missing there, the
 interrogation stops with an error that says so. A Spark Connect session takes the slower path of a
 database table without spatial functions, with the distinct geometries collected.
+
+### Sedona and Spark's Geometry Types
+
+A column of [Apache Sedona](https://sedona.apache.org)'s `geometry` type is checked with Sedona's
+own `ST_` functions, in Spark SQL, as a DuckDB or PostGIS table is checked with theirs. The Spark
+session needs Sedona's jars and its SQL extensions, as `SedonaContext.create()` sets up:
+
+```python
+from sedona.spark import SedonaContext
+
+sedona = SedonaContext.create(spark)
+zones_sedona = sedona.read.format("geoparquet").load("zones.parquet")
+
+(
+    pb.Validate(data=zones_sedona, tbl_name="zones")
+    .col_vals_geo_valid(columns="geometry")
+    .col_vals_geo_not_overlapping(columns="geometry")
+    .interrogate()
+)
+```
+
+The checks of each row, and the measures of `pb.geo`, run in Spark SQL. The steps that compare
+rows (the checks across rows, and those of stacked locations and speeds) read the geometries as
+EWKB (WKB with each geometry's SRID) and check them on the executors, as they do for a `binary`
+column. The column's CRS is that of its geometries' SRID, when they all have the same one.
+
+Spark 4.1's own `GEOMETRY` and `GEOGRAPHY` types (with `spark.sql.geospatial.enabled` set to
+`true`) have no spatial functions but those that read and write WKB, so the steps read their
+geometries as WKB and check them as they do those of a `binary` column. The column's CRS is its
+type's SRID (or its geometries' SRID, for a type of the `ANY` SRID). The edges of a `GEOGRAPHY` are
+geodesics in Spark, and shapely takes them to be straight in longitude and latitude, so the steps
+whose checks depend on the edges say so in a note.
 
 ## In YAML and CI
 
